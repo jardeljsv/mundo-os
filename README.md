@@ -23,3 +23,6 @@ Administração > Empresa: identificação fiscal, contatos, endereço e logomar
 
 ## 0.9.4
 Cadastro ampliado de clientes: identificação, contatos, endereço cadastral/de cobrança e observações; locais de atendimento permanecem independentes. PDFs exibem documento e contatos do cliente. Campos novos opcionais e migração aditiva.
+
+## 0.9.5
+Equipamentos: escolha do cliente, filtro de locais por cliente, seleção automática de unidade única e criação de local no formulário (com opção de aproveitar endereço cadastral). O vínculo persistido continua sendo site_id; pesquisa inclui nome de cliente/unidade.

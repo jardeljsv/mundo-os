@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         migrate_communications(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.4", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.5", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
