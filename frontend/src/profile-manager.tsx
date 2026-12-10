@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from "react";
-const names:Record<string,string>={orders:"Ordens de serviço",agenda:"Agenda técnica",reports:"Relatórios",customers:"Clientes",sites:"Locais de atendimento",equipment:"Equipamentos",catalog:"Cadastros auxiliares",inventory:"Materiais e serviços",contracts:"Contratos",checklists:"Checklists",portalAdmin:"Portal do cliente",finance:"Financeiro",audit:"Auditoria",users:"Usuários",profiles:"Perfis de acesso",company:"Empresa",communications:"Comunicação"};
+const names:Record<string,string>={orders:"Ordens de serviço",agenda:"Agenda técnica",reports:"Relatórios",customers:"Clientes",sites:"Locais de atendimento",equipment:"Equipamentos",catalog:"Cadastros auxiliares",inventory:"Materiais e serviços",contracts:"Contratos",checklists:"Checklists",portalAdmin:"Portal do cliente",finance:"Financeiro",audit:"Auditoria",users:"Usuários",profiles:"Perfis de acesso",company:"Empresa",communications:"Comunicação",integrations:"Integrações"};
 export default function ProfileManager({api,onChange}:any){
  const [profiles,S]=useState<any[]>([]),[editing,E]=useState<any>(null),[name,N]=useState(""),[base,B]=useState("supervisor"),[modules,M]=useState<string[]>([]),[error,X]=useState(""),[notice,Q]=useState(""),[busy,L]=useState(false);
  async function load(){S(await api("profiles"))}

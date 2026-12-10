@@ -189,6 +189,34 @@ def main():
         if runs:break
         time.sleep(5)
     check("Scheduler gera preventiva única",runs==1)
+    check("API começa desativada",not req("/integrations",a)["enabled"])
+    req("/integrations",tech,expected=403)
+    cl=req("/integrations/clients",a,{"name":"HML API","scopes":["customers:read","orders:read","orders:write"]},expected=201)
+    ip=f"/integrations/clients/{cl['id']}"
+    req(ip+"/token",b,{"days":1},expected=404)
+    it=req(ip+"/token",a,{"days":1})["token"]
+    req("/integration/v1/customers",it,expected=401)
+    req("/integrations",a,{"enabled":True},method="PUT")
+    check("Consulta externa isolada",any(r["id"]==customer for r in req("/integration/v1/customers",it)["items"]))
+    req("/integration/v1/equipment",it,expected=403)
+    req("/me",it,expected=401)
+    req("/integration/v1/orders",a,expected=401)
+    order={"customer_id":customer,"site_id":site,"equipment_id":equipment,"title":"OS integração HML","description":"Teste de integração","kind":"corretiva","priority":"normal"}
+    req("/integration/v1/orders",it,{**order,"site_id":999999999},expected=422)
+    ext=req("/integration/v1/orders",it,order,expected=201)["id"]
+    check("OS criada pela API",req(f"/orders/{ext}",a)["request_source"]=="integration")
+    check("Histórico de integração",any(e["order_id"]==ext for e in req("/integrations",a)["events"]))
+    cfg=req("/integrations",a)
+    check("Token não exposto na listagem",all("token_hash" not in x and "token" not in x for x in cfg["clients"]))
+    it2=req(ip+"/token",a,{"days":1})["token"]
+    req("/integration/v1/orders",it,expected=401)
+    req("/integration/v1/orders",it2)
+    req("/integrations",a,{"enabled":False},method="PUT")
+    req("/integration/v1/orders",it2,expected=401)
+    req("/integrations",a,{"enabled":True},method="PUT")
+    req(ip+"/revoke",a,{})
+    req("/integration/v1/orders",it2,expected=401)
+    req("/integrations",a,{"enabled":False},method="PUT")
     req("/logout",tech,{})
     req("/me",tech,expected=401)
     # Revoke all other test sessions without exposing credentials.
@@ -207,5 +235,7 @@ if __name__=="__main__":
                 with db() as c:
                     c.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE company_id=ANY(%s))",(created_tenants,))
                     c.execute("DELETE FROM portal_tokens WHERE company_id=ANY(%s)",(created_tenants,))
+                    c.execute("UPDATE integration_settings SET enabled=false WHERE company_id=ANY(%s)",(created_tenants,))
+                    c.execute("UPDATE integration_clients SET token_hash=NULL,token_prefix=NULL,expires_at=NULL WHERE company_id=ANY(%s)",(created_tenants,))
                     c.execute("UPDATE contracts SET active=false WHERE company_id=ANY(%s)",(created_tenants,))
             except Exception as exc:print("ATENÇÃO: revogação de acessos de teste falhou:",type(exc).__name__,file=sys.stderr)

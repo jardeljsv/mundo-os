@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         migrate_communications(c)
         from app.operations import migrate as migrate_operations
         migrate_operations(c)
+        from app.integrations import migrate as migrate_integrations
+        migrate_integrations(c)
     yield
 
 app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -84,7 +86,7 @@ class Login(BaseModel):
 
 BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro"}
 COMMON=["orders","agenda","reports","customers","sites","equipment","catalog"]
-MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit"],"technician":COMMON,"finance":COMMON+["finance"]}
+MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit"],"technician":COMMON,"finance":COMMON+["finance"]}
 Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
@@ -413,3 +415,6 @@ app.include_router(communications_router)
 
 from app.operations import router as operations_router
 app.include_router(operations_router)
+
+from app.integrations import router as integrations_router
+app.include_router(integrations_router)
