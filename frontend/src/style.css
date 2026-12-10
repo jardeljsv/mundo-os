@@ -12,3 +12,36 @@ textarea{font:inherit;border:1px solid #cad6e2;border-radius:8px;padding:11px;mi
  .mobile-order-cards{display:grid;gap:12px}.desktop-order-table{display:none}.mobile-order-card{display:grid;gap:8px;border:1px solid #dce5ec;background:white;border-radius:12px;padding:14px;overflow-wrap:anywhere}.mobile-order-card h3{font-size:17px;line-height:1.3;font-weight:750;margin:0;color:#183044}.mobile-order-card p{margin:0;font-size:14px}.mobile-order-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.mobile-order-card button{width:100%;margin-top:5px}.mobile-priority{font-size:12px;color:#536b7e}.priority-high{color:#9b5707;font-weight:700}.os-detail,.os-list{scroll-margin-top:12px}.os-list-selected{display:none}.os-detail .heading .actions{width:100%}.os-detail .heading .actions button{flex:1}.os-detail .subform button{width:100%}
  .technician-shell main{padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))}.mobile-quicknav{position:fixed;bottom:0;left:0;right:0;z-index:20;display:flex;background:#102638;padding:5px 8px calc(5px + env(safe-area-inset-bottom,0px));box-shadow:0 -3px 12px #10263822;justify-content:space-around}.mobile-quicknav button{flex:1;min-height:50px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:transparent;color:#cfdfeb;font-size:12px;padding:5px}.mobile-quicknav button.active{background:#087e76;color:white}.rd-actions{width:100%}.rd-actions button{flex:1}.rd .rd-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+
+/* Compact order detail: keep actions visible, secondary information expandable. */
+.os-list-selected{display:none}
+.os-detail{gap:12px;padding:20px;min-width:0}
+.os-detail>.heading{margin:0;padding-bottom:14px;border-bottom:1px solid #e0e8ed}
+.os-detail>.heading h2{font-size:23px;line-height:1.3;margin:0 0 6px;overflow-wrap:anywhere}
+.os-summary-grid{display:grid;grid-template-columns: minmax(0,1fr) minmax(0,1.2fr);gap:12px}
+.os-block,.os-fold{border:1px solid #dce5ec;border-radius:10px;min-width:0;overflow-wrap:anywhere}
+.os-block{padding:14px;background:#f8fafb}
+.os-block h3,.os-fold summary{color:#153b50;font-weight:750;font-size:15px}
+.os-block h3{margin:0 0 10px;padding-left:9px;border-left:3px solid #087e76}
+.os-description{color:#183044;white-space:pre-wrap;margin:0 0 8px}
+.os-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 16px;margin:0}
+.os-facts dt{font-size:11px;color:#657589;font-weight:650}.os-facts dd{font-size:14px;font-weight:600;margin:2px 0 0}
+.os-completed{background:#f1faf8;border-color:#c7e8e1}
+.os-signatures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.os-signatures>div{display:grid;gap:4px;background:white;border:1px solid #dce5ec;border-radius:8px;padding:10px;min-width:0}
+.os-signatures img{width:100%;height:105px;object-fit:contain;background:#fff}
+.os-signatures b{font-size:13px}
+.os-fold{background:white}
+.os-fold>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;padding:13px 15px;min-height:46px}
+.os-fold>summary::-webkit-details-marker{display:none}
+.os-fold>summary::before{content:"›";font-size:23px;color:#087e76;line-height:1;transition:transform .15s}
+.os-fold[open]>summary::before{transform:rotate(90deg)}
+.os-fold[open]>summary{border-bottom:1px solid #dce5ec;background:#f5f9fa;border-radius:10px 10px 0 0}
+.os-count{margin-left:auto;background:#edf2f6;padding:3px 8px;border-radius:12px;font-size:11px;color:#536b7e;font-weight:600}
+.os-fold>.subform,.os-timeline{padding:14px;border-top:0;display:grid;gap:10px}
+.os-fold>.subform>h2{display:none}
+.os-fold>.subform>h3{font-weight:700;color:#153b50;margin-top:6px}
+.os-detail>.subform{border:1px solid #cce3df;background:#f8fcfb;border-radius:10px;padding:14px}
+.os-status-open,.os-status-assigned{background:#e5efff;color:#254e9a}.os-status-review{background:#fff0cf;color:#89550e}.os-status-finance,.os-status-billed{background:#eee8ff;color:#6243a2}
+@media(max-width:850px){.os-detail{padding:13px;gap:10px}.os-summary-grid{grid-template-columns:1fr}.os-detail>.heading h2{font-size:20px}.os-block{padding:12px}.os-signatures>div{padding:8px}.os-signatures img{height:80px}.os-signatures b{font-size:12px}.os-fold>summary{font-size:14px}.os-facts{gap:8px}}
+@media(max-width:360px){.os-signatures{grid-template-columns:1fr}}
