@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         migrate(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.1", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -69,7 +69,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.9.0"}
+    return {"status":"ok","database":"ok","version":"0.9.1"}
 
 @app.post("/api/login")
 def login(data: Login):

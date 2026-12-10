@@ -27,6 +27,8 @@ def migrate(c):
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id),
  order_id bigint NOT NULL REFERENCES work_orders(id), actor_id bigint NOT NULL REFERENCES users(id),
  action text NOT NULL, detail text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now());
+ ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signature text;
+ ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signed_at timestamptz;
  CREATE INDEX IF NOT EXISTS wo_company_status ON work_orders(company_id,status);
  CREATE INDEX IF NOT EXISTS event_company_order ON order_events(company_id,order_id);""")
 class Input(BaseModel):
@@ -47,6 +49,7 @@ class Solution(Input):
     solution:str=Field(min_length=3,max_length=8000)
     signer:str=Field(min_length=2,max_length=160)
     signature:str=Field(min_length=30,max_length=500000)
+    technician_signature:str=Field(min_length=30,max_length=500000)
 class Decision(Input):
     approve:bool
     reason:str=Field(default="",max_length=2000)
@@ -128,17 +131,30 @@ def start(i:int,u=Depends(current)):
     with db() as c:
         row=get(c,u,i,True);state(row,"assigned");transition(c,i,"in_progress");event(c,u,i,"started")
     return {"ok":True}
+def validate_signature(value):
+    from PIL import Image
+    try:
+        if not value.startswith("data:image/png;base64,"):raise ValueError()
+        raw=base64.b64decode(value.split(",",1)[1],validate=True)
+        if len(raw)>350000:raise ValueError()
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format!="PNG" or image.width>2000 or image.height>1000:raise ValueError()
+            rgba=image.convert("RGBA")
+            from PIL import ImageChops
+            bg=Image.new("RGBA",rgba.size,"white")
+            bg.alpha_composite(rgba)
+            if not ImageChops.difference(bg.convert("RGB"),Image.new("RGB",rgba.size,"white")).getbbox():raise ValueError()
+    except (ValueError,OSError,Image.DecompressionBombError):
+        raise HTTPException(422,"Assinatura inválida ou vazia")
+
 @router.post("/orders/{i}/solution")
 def solution(i:int,d:Solution,u=Depends(current)):
     require(u,"technician")
-    if not d.signature.startswith("data:image/png;base64,"):raise HTTPException(422,"Assinatura inválida")
-    try:
-        b=base64.b64decode(d.signature.split(",",1)[1],validate=True)
-        if not b.startswith(b"\x89PNG\r\n\x1a\n") or len(b)>350000:raise ValueError()
-    except ValueError:raise HTTPException(422,"Assinatura inválida")
+    validate_signature(d.signature)
+    validate_signature(d.technician_signature)
     with db() as c:
         row=get(c,u,i,True);state(row,"in_progress")
-        c.execute("UPDATE work_orders SET solution=%s,signer=%s,signature=%s,signed_at=now(),status='review' WHERE id=%s",(d.solution,d.signer,d.signature,i));event(c,u,i,"submitted")
+        c.execute("UPDATE work_orders SET solution=%s,signer=%s,signature=%s,signed_at=now(),technician_signature=%s,technician_signed_at=now(),status='review' WHERE id=%s",(d.solution,d.signer,d.signature,d.technician_signature,i));event(c,u,i,"submitted")
     return {"ok":True}
 @router.post("/orders/{i}/decision")
 def decision(i:int,d:Decision,u=Depends(current)):
@@ -149,7 +165,7 @@ def decision(i:int,d:Decision,u=Depends(current)):
         if d.approve:
             c.execute("UPDATE work_orders SET status='finance',approved_by=%s,approved_at=now() WHERE id=%s",(u["id"],i))
         else:
-            c.execute("UPDATE work_orders SET status='in_progress',signature=NULL,signer=NULL,signed_at=NULL WHERE id=%s",(i,))
+            c.execute("UPDATE work_orders SET status='in_progress',signature=NULL,signer=NULL,signed_at=NULL,technician_signature=NULL,technician_signed_at=NULL WHERE id=%s",(i,))
         event(c,u,i,"approved" if d.approve else "returned",d.reason)
     return {"ok":True}
 @router.post("/orders/{i}/bill")
@@ -219,3 +235,49 @@ def audit(u=Depends(current)):
             for e in rows:
                 if e["action"] in ("billed","paid"):e["detail"]=""
         return rows
+
+@router.get("/orders/{i}/pdf")
+def order_pdf(i:int,u=Depends(current)):
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from xml.sax.saxutils import escape
+    from zoneinfo import ZoneInfo
+    with db() as c:
+        row=get(c,u,i)
+        info=c.execute("""SELECT co.name AS company,cu.name AS customer,s.name AS site,s.address,
+        e.name AS equipment,t.name AS technician,ap.name AS supervisor FROM work_orders w
+        JOIN companies co ON co.id=w.company_id JOIN customers cu ON cu.id=w.customer_id
+        JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id
+        LEFT JOIN users t ON t.id=w.technician_id LEFT JOIN users ap ON ap.id=w.approved_by
+        WHERE w.id=%s AND w.company_id=%s""",(i,u["company_id"])).fetchone()
+    out=io.BytesIO()
+    doc=SimpleDocTemplate(out,pagesize=A4,rightMargin=42,leftMargin=42,topMargin=42,bottomMargin=42)
+    styles=getSampleStyleSheet()
+    styles["Title"].textColor=colors.HexColor("#102638")
+    styles["Heading2"].textColor=colors.HexColor("#087e76")
+    def txt(v):return escape(str(v if v is not None else "Não informado")).replace("\n","<br/>")
+    def datefmt(v):return v.astimezone(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M") if v else "Não registrado"
+    status={"open":"Aberta","assigned":"Distribuída","in_progress":"Em atendimento","review":"Aguardando aprovação","finance":"Aprovada - financeiro","billed":"A receber","paid":"Recebida"}
+    story=[Paragraph("MUNDO OS | Ordem de serviço #"+str(i),styles["Title"]),Paragraph(txt(info["company"]),styles["Heading2"]),Paragraph("Situação: "+txt(status.get(row["status"],row["status"])),styles["Normal"]),Spacer(1,12)]
+    for label,value in [("Cliente",info["customer"]),("Local",info["site"]),("Endereço",info["address"]),("Equipamento",info["equipment"]),("Técnico",info["technician"]),("Abertura",datefmt(row["created_at"])),("Agendamento",datefmt(row["scheduled_at"])),("Tipo",row["kind"]),("Prioridade",row["priority"])]:
+        story.append(Paragraph("<b>"+label+":</b> "+txt(value),styles["Normal"]))
+    for label,value in [("Serviço solicitado",row["title"]),("Descrição",row["description"]),("Solução técnica",row["solution"])]:
+        story.extend([Spacer(1,10),Paragraph(label,styles["Heading2"]),Paragraph(txt(value),styles["BodyText"])])
+    story.extend([Spacer(1,12),Paragraph("Assinaturas",styles["Heading2"])])
+    for label,name,signature,at in [("Técnico responsável",info["technician"],row["technician_signature"],row["technician_signed_at"]),("Cliente responsável",row["signer"],row["signature"],row["signed_at"])]:
+        story.append(Paragraph("<b>"+label+":</b> "+txt(name),styles["Normal"]))
+        if signature:
+            try:
+                raw=base64.b64decode(signature.split(",",1)[1],validate=True)
+                img=Image(io.BytesIO(raw));img._restrictSize(250,95);img.hAlign="LEFT";story.append(img)
+            except (ValueError,OSError,IndexError):story.append(Paragraph("Imagem indisponível",styles["Normal"]))
+        else:story.append(Paragraph("Assinatura não registrada",styles["Normal"]))
+        story.extend([Paragraph(datefmt(at),styles["Normal"]),Spacer(1,10)])
+    story.append(Paragraph("Supervisor: "+txt(info["supervisor"])+" | "+txt(datefmt(row["approved_at"])),styles["Normal"]))
+    story.append(Paragraph("Assinaturas manuscritas eletrônicas; não constituem certificação digital.",styles["Normal"]))
+    def footer(canvas,doc):
+        canvas.setFont("Helvetica",9);canvas.setFillColor(colors.HexColor("#657589"));canvas.drawString(42,24,"Mundo ITSM | Mundo OS");canvas.drawRightString(A4[0]-42,24,str(doc.page))
+    doc.build(story,onFirstPage=footer,onLaterPages=footer)
+    return StreamingResponse(iter([out.getvalue()]),media_type="application/pdf",headers={"Content-Disposition":f"attachment; filename=OS-{i}.pdf","Cache-Control":"no-store"})

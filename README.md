@@ -9,3 +9,6 @@ Cadastros operacionais: clientes PF/PJ, locais, equipamentos e catálogo. Admin 
 
 ## 0.9.0 — fluxo integrado (homologação)
 Admin/supervisor abrem e distribuem OS. Técnico atribuído inicia e coleta assinatura manuscrita (PNG) e solução. Supervisor aprova ou devolve. Financeiro registra valores, desconto, vencimento e recebimento. Relatórios CSV e auditoria de eventos da OS. WhatsApp via link manual, e-mail via SMTP STARTTLS (configure SMTP_HOST, SMTP_PORT, SMTP_FROM, SMTP_USER, SMTP_PASSWORD no .env). Não há emissão fiscal, integração bancária, assinatura certificada, confirmação de WhatsApp, auditoria de todos os cadastros ou testes de produção. Use HTTPS antes de dados reais.
+
+## 0.9.1
+Coleta obrigatória de duas assinaturas manuscritas nas novas soluções técnicas. PDF autenticado por OS, com identificação, solução, assinaturas e aprovação. OS anteriores permanecem intactas e mostram assinatura não registrada quando ausente. Devolução ao técnico exige novas assinaturas.
