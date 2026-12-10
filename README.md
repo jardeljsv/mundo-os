@@ -1,7 +1,5 @@
 # Mundo OS
 
-Gestão de serviços técnicos e financeiros — Mundo ITSM.
+Base técnica 0.1.0 (não é MVP funcional).
 
-Projeto em desenvolvimento. Stack: FastAPI, React, TypeScript, Tailwind, PostgreSQL e Docker Compose.
-
-Nenhuma credencial ou dado real deve ser versionado.
+Crie `.env` com POSTGRES_PASSWORD forte e execute `docker compose up -d --build`. Porta 8092. Endpoint `/api/health`. Não insira dados reais até implementar autenticação e HTTPS.
