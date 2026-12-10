@@ -202,23 +202,88 @@ def message(i:int,d:Message,u=Depends(current)):
         smtp_send(s,customer["email"],f"Mundo OS #{i}",d.message)
         event(c,u,i,"email_sent")
     return {"ok":True}
+REPORT_STATUS={"open":"Aberta","assigned":"Distribuída","in_progress":"Em atendimento","review":"Aguardando aprovação","finance":"Aguardando financeiro","billed":"A receber","paid":"Recebida"}
+REPORT_KIND={"preventiva":"Preventiva","corretiva":"Corretiva","instalacao":"Instalação","vistoria":"Vistoria"}
+def report_data(c,u,start=None,end=None,status=None,technician=None,customer=None):
+    from zoneinfo import ZoneInfo
+    from collections import Counter
+    tz=ZoneInfo("America/Sao_Paulo")
+    today=datetime.now(tz).date()
+    if start and end and start>end:raise HTTPException(422,"Período inválido")
+    if status and status not in REPORT_STATUS:raise HTTPException(422,"Status inválido")
+    all_rows=listing(c,u)
+    def day(r):return r["created_at"].astimezone(tz).date()
+    rows=[r for r in all_rows if (not start or day(r)>=start) and (not end or day(r)<=end) and (not status or r["status"]==status) and (not technician or r["technician"]==technician) and (not customer or r["customer"]==customer)]
+    money=u["role"] in ("admin","finance")
+    counts=dict(Counter(r["status"] for r in rows))
+    def grouped(key):return [{"name":k,"count":v} for k,v in Counter(r[key] or "Não informado" for r in rows).most_common()]
+    def net(r):return (r.get("amount") or Decimal(0))-(r.get("discount") or Decimal(0))
+    def total(state):return sum((net(r) for r in rows if r["status"]==state),Decimal(0))
+    trend=Counter(day(r).strftime("%Y-%m") for r in rows)
+    report={"counts":counts,"total":len(rows),"completed":sum(counts.get(s,0) for s in ("finance","billed","paid")),
+        "receivable":total("billed") if money else None,"received":total("paid") if money else None,
+        "overdue":sum((net(r) for r in rows if r["status"]=="billed" and r.get("due_date") and r["due_date"]<today),Decimal(0)) if money else None,
+        "by_kind":grouped("kind"),"by_priority":grouped("priority"),"by_technician":grouped("technician"),"by_customer":grouped("customer"),
+        "trend":[{"name":k,"count":v} for k,v in sorted(trend.items())],
+        "technicians":sorted({r["technician"] for r in all_rows if r["technician"]}),"customers":sorted({r["customer"] for r in all_rows}),
+        "rows":rows,"financial":money}
+    return report
 @router.get("/reports")
-def reports(u=Depends(current)):
-    with db() as c:
-        rows=listing(c,u)
-        counts={}
-        for r in rows:counts[r["status"]]=counts.get(r["status"],0)+1
-        money=u["role"] in ("admin","finance")
-        return {"counts":counts,"receivable":sum((r["amount"]-r["discount"] for r in rows if r["status"]=="billed"),Decimal(0)) if money else None,"received":sum((r["amount"]-r["discount"] for r in rows if r["status"]=="paid"),Decimal(0)) if money else None}
+def reports(start:date|None=None,end:date|None=None,status:str|None=None,technician:str|None=None,customer:str|None=None,u=Depends(current)):
+    with db() as c:return report_data(c,u,start,end,status,technician,customer)
+def report_columns(money):
+    cols=[("id","OS"),("title","Título"),("customer","Cliente"),("site","Local"),("status","Status"),("technician","Técnico"),("priority","Prioridade"),("kind","Tipo"),("created_at","Abertura"),("scheduled_at","Agendamento")]
+    if money:cols += [("amount","Valor bruto"),("discount","Desconto"),("due_date","Vencimento"),("paid_at","Recebimento")]
+    return cols
+def report_value(r,k):
+    from zoneinfo import ZoneInfo
+    v=r.get(k)
+    if k=="status":return REPORT_STATUS.get(v,v)
+    if k=="kind":return REPORT_KIND.get(v,v)
+    if isinstance(v,datetime):return v.astimezone(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M")
+    if isinstance(v,date):return v.strftime("%d/%m/%Y")
+    if isinstance(v,Decimal):return format(v,".2f").replace(".",",")
+    return "" if v is None else str(v)
 @router.get("/reports/csv")
-def export(u=Depends(current)):
-    with db() as c:rows=listing(c,u)
-    out=io.StringIO();w=csv.writer(out,delimiter=";");w.writerow(["OS","Título","Cliente","Local","Status","Técnico","Prioridade","Agendamento"])
-    def safe(v):
-        s=str(v if v is not None else "")
-        return "'"+s if s.startswith(("=","+","-","@","\t","\r")) else s
-    for r in rows:w.writerow([safe(r[k]) for k in ("id","title","customer","site","status","technician","priority","scheduled_at")])
+def export(start:date|None=None,end:date|None=None,status:str|None=None,technician:str|None=None,customer:str|None=None,u=Depends(current)):
+    with db() as c:d=report_data(c,u,start,end,status,technician,customer)
+    cols=report_columns(d["financial"])
+    out=io.StringIO();w=csv.writer(out,delimiter=";");w.writerow([label for _,label in cols])
+    def safe(v):return "'"+v if v.startswith(("=","+","-","@","\t","\r")) else v
+    for r in d["rows"]:w.writerow([safe(report_value(r,k)) for k,_ in cols])
     return StreamingResponse(iter(["\ufeff"+out.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=mundo-os.csv"})
+@router.get("/reports/pdf")
+def report_pdf(start:date|None=None,end:date|None=None,status:str|None=None,technician:str|None=None,customer:str|None=None,u=Depends(current)):
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4,landscape
+    from xml.sax.saxutils import escape
+    with db() as c:
+        d=report_data(c,u,start,end,status,technician,customer)
+        company=c.execute("SELECT name FROM companies WHERE id=%s",(u["company_id"],)).fetchone()["name"]
+    out=io.BytesIO();styles=getSampleStyleSheet()
+    def p(v,style="Normal"):return Paragraph(escape(str(v)),styles[style])
+    def table(rows,widths):
+        t=Table(rows,colWidths=widths,repeatRows=1)
+        t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#14394b")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#edf4f5")]),("VALIGN",(0,0),(-1,-1),"TOP"),("BOTTOMPADDING",(0,0),(-1,-1),7),("TOPPADDING",(0,0),(-1,-1),7)]))
+        return t
+    story=[p("MUNDO OS  |  "+company,"Heading2"),p("Relatório gerencial de ordens de serviço","Title"),
+        p("Abertura: "+(start.strftime("%d/%m/%Y") if start else "Sem limite")+" até "+(end.strftime("%d/%m/%Y") if end else "Sem limite")),
+        p("Status: "+REPORT_STATUS.get(status,"Todos")+"  |  Técnico: "+(technician or "Todos")+"  |  Cliente: "+(customer or "Todos")),Spacer(1,10),
+        p(f"Total: {d['total']} OS  |  Conclusão técnica aprovada: {d['completed']} OS","Heading2")]
+    if d["financial"]:
+        def brl(v):return "R$ "+format(v,",.2f").replace(",","X").replace(".",",").replace("X",".")
+        story.append(p("A receber: "+brl(d["receivable"])+"  |  Recebido: "+brl(d["received"])+"  |  Vencido: "+brl(d["overdue"])))
+    story += [Spacer(1,12),table([["Aberta","Distribuída","Em atendimento","Em aprovação","No financeiro","A receber","Recebida"],[str(d["counts"].get(k,0)) for k in REPORT_STATUS]],[108]*7),Spacer(1,14),p("Detalhamento","Heading2")]
+    keys=["id","created_at","title","customer","technician","status"]
+    rows=[["OS","Abertura","Título","Cliente","Técnico","Status"]]+[[p(report_value(r,k)) for k in keys] for r in d["rows"]]
+    if not d["rows"]:story.append(p("Nenhuma OS encontrada para os filtros selecionados."))
+    else:story.append(table(rows,[40,105,225,150,110,140]))
+    def footer(canvas,doc):
+        canvas.setFont("Helvetica",9);canvas.setFillColor(colors.HexColor("#64748b"));canvas.drawString(36,20,"Mundo ITSM  |  Relatório gerencial");canvas.drawRightString(806,20,f"Página {doc.page}")
+    SimpleDocTemplate(out,pagesize=landscape(A4),rightMargin=36,leftMargin=36,topMargin=30,bottomMargin=36).build(story,onFirstPage=footer,onLaterPages=footer)
+    return StreamingResponse(iter([out.getvalue()]),media_type="application/pdf",headers={"Content-Disposition":"attachment; filename=mundo-os-relatorio.pdf"})
 @router.get("/audit")
 def audit(u=Depends(current)):
     require(u,"admin","supervisor")
