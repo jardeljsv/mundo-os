@@ -114,7 +114,7 @@ def detail(i:int,u=Depends(current)):
     with db() as c:
         row=get(c,u,i)
         row["billing"]=c.execute("SELECT * FROM billing WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","finance") and access(u,"finance") else None
-        row["events"]=c.execute("SELECT e.action,e.detail,e.created_at,u.name AS actor FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.order_id=%s AND e.company_id=%s ORDER BY e.id",(i,u["company_id"])).fetchall()
+        row["events"]=c.execute("SELECT e.action,e.detail,e.created_at,u.name AS actor,CASE WHEN e.action='assigned' THEN (SELECT t.name FROM users t WHERE t.company_id=e.company_id AND t.id::text=e.detail) END AS assigned_technician FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.order_id=%s AND e.company_id=%s ORDER BY e.id",(i,u["company_id"])).fetchall()
         if not (u["role"] in ("admin","finance") and access(u,"finance")):
             for e in row["events"]:
                 if e["action"] in ("billed","paid"):e["detail"]=""
@@ -290,7 +290,7 @@ def report_pdf(start:date|None=None,end:date|None=None,status:str|None=None,tech
 def audit(u=Depends(current)):
     require(u,"admin","supervisor")
     with db() as c:
-        rows=c.execute("SELECT e.order_id,e.action,e.detail,e.created_at,u.name AS actor FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.company_id=%s ORDER BY e.id DESC LIMIT 500",(u["company_id"],)).fetchall()
+        rows=c.execute("SELECT e.order_id,e.action,e.detail,e.created_at,u.name AS actor,CASE WHEN e.action='assigned' THEN (SELECT t.name FROM users t WHERE t.company_id=e.company_id AND t.id::text=e.detail) END AS assigned_technician FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.company_id=%s ORDER BY e.id DESC LIMIT 500",(u["company_id"],)).fetchall()
         if u["role"]!="admin":
             for e in rows:
                 if e["action"] in ("billed","paid"):e["detail"]=""
