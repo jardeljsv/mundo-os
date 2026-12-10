@@ -107,7 +107,7 @@ def profile_guard(u,request):
     if request is None or (u["active_profile"] in BUILTINS and not u.get("configured")):return
     path=request.url.path.removeprefix("/api/")
     parts=path.split("/")
-    if path in ("me","me/profile","logout","dashboard"):return
+    if path in ("me","me/profile","logout","dashboard","dashboard/overview"):return
     first=parts[0]
     required=[]
     if first in ("users","profiles","company","communications","integrations"):required=[first]
@@ -398,6 +398,48 @@ def check_refs(c,resource,values,cid):
         seed(c,cid)
         if not c.execute("SELECT id FROM catalog WHERE company_id=%s AND category='equipment' AND name=%s",(cid,values["kind"])).fetchone():
             raise HTTPException(422,"Tipo de equipamento inválido")
+@app.get("/api/dashboard/overview")
+def overview(u=Depends(current)):
+    from app.workflow import listing
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from decimal import Decimal
+    from collections import Counter
+    tz=ZoneInfo("America/Sao_Paulo")
+    now=datetime.now(tz);today=now.date()
+    role=u["role"]
+    operational=access(u,"orders") or access(u,"agenda")
+    financial=role in ("admin","finance") and access(u,"finance")
+    with db() as c:
+        rows=listing(c,u) if operational or financial else []
+        records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if role=="admin" and access(u,t)}
+    def day(r,key):return r[key].astimezone(tz).date() if r.get(key) else None
+    def safe_row(r):
+        return {k:r.get(k) for k in ("id","title","customer","site","equipment","technician","priority","status","scheduled_at")}
+    active=[r for r in rows if r["status"] in ("open","assigned","in_progress")]
+    agenda=sorted([r for r in active if r.get("scheduled_at")],key=lambda r:r["scheduled_at"])
+    due=[r for r in agenda if r["scheduled_at"]<now]
+    today_rows=[r for r in agenda if day(r,"scheduled_at")==today]
+    queue=sorted([r for r in active if r["status"] in ("open","assigned","in_progress")],key=lambda r:(0 if r["priority"]=="urgente" else 1 if r["priority"]=="alta" else 2,r["scheduled_at"] is None,r["scheduled_at"] or now,r["id"]))
+    scope_rows=rows if operational else []
+    counts=dict(Counter(r["status"] for r in scope_rows))
+    result={"role":role,"operational":operational,"financial":financial,"records":records,"counts":counts,
+        "today":len(today_rows) if operational else None,"overdue":len(due) if operational else None,
+        "urgent":sum(r["priority"] in ("urgente","alta") for r in active) if operational else None,
+        "completed":sum(r["status"] in ("finance","billed","paid") for r in scope_rows),
+        "agenda":[safe_row(r) for r in today_rows[:12]] if operational else [],
+        "queue":[safe_row(r) for r in queue[:12]] if operational else [],
+        "review":[safe_row(r) for r in rows if r["status"]=="review"][:12] if operational and role in ("admin","supervisor") else [],
+        "technicians":sorted([{"name":k,"count":v} for k,v in Counter(r["technician"] for r in active if r.get("technician")).items()],key=lambda x:(-x["count"],x["name"])) if operational and role in ("admin","supervisor") else []}
+    if financial:
+        def net(r):return (r.get("amount") or Decimal(0))-(r.get("discount") or Decimal(0))
+        billed=[r for r in rows if r["status"]=="billed"]
+        paid=[r for r in rows if r["status"]=="paid"]
+        overdue=[r for r in billed if r.get("due_date") and r["due_date"]<today]
+        outstanding=sorted([r for r in rows if r["status"] in ("finance","billed")],key=lambda r:(r.get("due_date") or today,r["id"]))
+        result["finance"]={"pending":sum(r["status"]=="finance" for r in rows),"billed":len(billed),"overdue_count":len(overdue),"receivable":sum((net(r) for r in billed),Decimal(0)),"overdue":sum((net(r) for r in overdue),Decimal(0)),"received_month":sum((net(r) for r in paid if day(r,"paid_at") and day(r,"paid_at").replace(day=1)==today.replace(day=1)),Decimal(0)),"rows":[{**safe_row(r),"amount":net(r) if r.get("amount") is not None else None,"due_date":r.get("due_date")} for r in outstanding[:12]]}
+    return result
+
 @app.get("/api/dashboard")
 def dashboard(u=Depends(current)):
     with db() as c:

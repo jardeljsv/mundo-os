@@ -198,6 +198,16 @@ def main():
         if runs:break
         time.sleep(5)
     check("Scheduler gera preventiva única",runs==1)
+    adm_dash=req("/dashboard/overview",a)
+    tech_dash=req("/dashboard/overview",tech)
+    sup_dash=req("/dashboard/overview",supervisor)
+    fin_dash=req("/dashboard/overview",finance)
+    check("Painel admin financeiro e cadastros",adm_dash["role"]=="admin" and adm_dash["financial"] and adm_dash["records"]["customers"]>=1)
+    check("Painel técnico sem dados financeiros ou cadastros globais",tech_dash["role"]=="technician" and not tech_dash["financial"] and "finance" not in tech_dash and tech_dash["records"]=={} and not tech_dash["technicians"])
+    check("Painel supervisor sem valores financeiros",sup_dash["role"]=="supervisor" and not sup_dash["financial"] and "finance" not in sup_dash)
+    check("Painel financeiro com valores",fin_dash["role"]=="finance" and fin_dash["financial"] and "received_month" in fin_dash["finance"])
+    check("Painel isolado por empresa",req("/dashboard/overview",b)["counts"]=={})
+
     check("API começa desativada",not req("/integrations",a)["enabled"])
     req("/integrations",tech,expected=403)
     cl=req("/integrations/clients",a,{"name":"HML API","scopes":["customers:read","orders:read","orders:write"]},expected=201)
