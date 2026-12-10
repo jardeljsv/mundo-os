@@ -237,7 +237,7 @@ def order_pdf(i:int,u=Depends(current)):
     from zoneinfo import ZoneInfo
     with db() as c:
         row=get(c,u,i)
-        info=c.execute("""SELECT co.name AS company,co.legal_name,co.tax_id,co.state_registration,co.municipal_registration,co.phone,co.email,co.website,co.postal_code,co.street,co.street_number,co.complement,co.district,co.city,co.state,co.logo,cu.name AS customer,s.name AS site,s.address,
+        info=c.execute("""SELECT co.name AS company,co.legal_name,co.tax_id,co.state_registration,co.municipal_registration,co.phone,co.email,co.website,co.postal_code,co.street,co.street_number,co.complement,co.district,co.city,co.state,co.logo,cu.name AS customer,cu.document AS customer_document,cu.phone AS customer_phone,cu.email AS customer_email,cu.contact_name AS customer_contact,s.name AS site,s.address,
         e.name AS equipment,t.name AS technician,ap.name AS supervisor FROM work_orders w
         JOIN companies co ON co.id=w.company_id JOIN customers cu ON cu.id=w.customer_id
         JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id
@@ -260,7 +260,7 @@ def order_pdf(i:int,u=Depends(current)):
     address=", ".join(info[k] for k in ("street","street_number","complement","district","city","state","postal_code") if info[k])
     if address:story.append(Paragraph("<b>Endereço:</b> "+txt(address),styles["Normal"]))
     story.extend([Spacer(1,12),Paragraph("Ordem de serviço #"+str(i),styles["Heading2"]),Paragraph("Situação: "+txt(status.get(row["status"],row["status"])),styles["Normal"]),Spacer(1,12)])
-    for label,value in [("Cliente",info["customer"]),("Local",info["site"]),("Endereço",info["address"]),("Equipamento",info["equipment"]),("Técnico",info["technician"]),("Abertura",datefmt(row["created_at"])),("Agendamento",datefmt(row["scheduled_at"])),("Tipo",row["kind"]),("Prioridade",row["priority"])]:
+    for label,value in [("Cliente",info["customer"]),("CPF/CNPJ do cliente",info["customer_document"] or None),("Contato do cliente",info["customer_contact"] or None),("Telefone do cliente",info["customer_phone"] or None),("E-mail do cliente",info["customer_email"] or None),("Local",info["site"]),("Endereço",info["address"]),("Equipamento",info["equipment"]),("Técnico",info["technician"]),("Abertura",datefmt(row["created_at"])),("Agendamento",datefmt(row["scheduled_at"])),("Tipo",row["kind"]),("Prioridade",row["priority"])]:
         story.append(Paragraph("<b>"+label+":</b> "+txt(value),styles["Normal"]))
     for label,value in [("Serviço solicitado",row["title"]),("Descrição",row["description"]),("Solução técnica",row["solution"])]:
         story.extend([Spacer(1,10),Paragraph(label,styles["Heading2"]),Paragraph(txt(value),styles["BodyText"])])

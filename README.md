@@ -20,3 +20,6 @@ Versão 0.9.2: configurações de comunicação por empresa.
 
 ## 0.9.3
 Administração > Empresa: identificação fiscal, contatos, endereço e logomarca PNG/JPG. Dados atuais da empresa aparecem nos PDFs de OS, inclusive anteriores quando gerados novamente. Migração aditiva preserva cadastros; não há snapshot histórico do cabeçalho.
+
+## 0.9.4
+Cadastro ampliado de clientes: identificação, contatos, endereço cadastral/de cobrança e observações; locais de atendimento permanecem independentes. PDFs exibem documento e contatos do cliente. Campos novos opcionais e migração aditiva.

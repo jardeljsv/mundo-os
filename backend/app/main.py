@@ -48,13 +48,27 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS logo text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS trade_name text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS state_registration text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS municipal_registration text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS contact_name text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS alternate_phone text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS billing_email text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS postal_code text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS street text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS street_number text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS complement text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS district text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS notes text NOT NULL DEFAULT ''")
         from app.workflow import migrate
         migrate(c)
         from app.communications import migrate as migrate_communications
         migrate_communications(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.3", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.4", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -184,6 +198,20 @@ class Customer(Record):
     document: Short = ""
     email: Short = ""
     phone: Short = ""
+    trade_name: str = Field(default="",max_length=160)
+    state_registration: str = Field(default="",max_length=160)
+    municipal_registration: str = Field(default="",max_length=160)
+    contact_name: str = Field(default="",max_length=160)
+    alternate_phone: str = Field(default="",max_length=160)
+    billing_email: str = Field(default="",max_length=160)
+    postal_code: str = Field(default="",max_length=20)
+    street: str = Field(default="",max_length=240)
+    street_number: str = Field(default="",max_length=30)
+    complement: str = Field(default="",max_length=160)
+    district: str = Field(default="",max_length=160)
+    city: str = Field(default="",max_length=160)
+    state: str = Field(default="",max_length=2)
+    notes: str = Field(default="",max_length=2000)
 class Site(Record):
     customer_id: int = Field(gt=0)
     name: Required
