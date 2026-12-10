@@ -16,6 +16,7 @@ def migrate(c):
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS started_at timestamptz;
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS finished_at timestamptz;
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS visit_note text NOT NULL DEFAULT '';
+    CREATE TABLE IF NOT EXISTS request_attachments(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,order_id bigint NOT NULL REFERENCES work_orders(id),name text NOT NULL,content bytea NOT NULL);
     CREATE TABLE IF NOT EXISTS evidence(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,order_id bigint NOT NULL REFERENCES work_orders(id),kind text NOT NULL,caption text NOT NULL,content bytea NOT NULL,created_at timestamptz DEFAULT now());
     CREATE TABLE IF NOT EXISTS checklist_templates(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),kind text NOT NULL,item text NOT NULL,UNIQUE(company_id,kind,item));
     CREATE TABLE IF NOT EXISTS checklist_answers(order_id bigint REFERENCES work_orders(id),template_id bigint REFERENCES checklist_templates(id),answer text NOT NULL,note text NOT NULL,PRIMARY KEY(order_id,template_id));
@@ -120,7 +121,7 @@ def order_ops(i:int,u=Depends(current)):
         quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"]!="technician" else None
         if u["role"]=="technician":
             for r in materials:r.pop("unit_price",None)
-        return {"templates":templates,"materials":materials,"quote":quote,"evidence":c.execute("SELECT id,kind,caption,created_at FROM evidence WHERE order_id=%s ORDER BY id",(i,)).fetchall(),"warranties":c.execute("SELECT * FROM warranties WHERE order_id=%s",(i,)).fetchall(),"started_at":row["started_at"],"finished_at":row["finished_at"],"visit_note":row["visit_note"]}
+        return {"attachments":attachment_list(c,i),"templates":templates,"materials":materials,"quote":quote,"evidence":c.execute("SELECT id,kind,caption,created_at FROM evidence WHERE order_id=%s ORDER BY id",(i,)).fetchall(),"warranties":c.execute("SELECT * FROM warranties WHERE order_id=%s",(i,)).fetchall(),"started_at":row["started_at"],"finished_at":row["finished_at"],"visit_note":row["visit_note"]}
 @router.post("/orders/{i}/evidence")
 def photo(i:int,d:Photo,u=Depends(current)):
     tech(u)
@@ -285,8 +286,54 @@ def portal(authorization:str=Header(default="")):
         from app.main import seed
         seed(c,p["company_id"])
         types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(p["company_id"],)).fetchall()
-        return {"equipment_types":[r["name"] for r in types],"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+        return {"equipment_types":[r["name"] for r in types],"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,(SELECT COALESCE(json_agg(json_build_object('id',a.id,'name',a.name,'size',octet_length(a.content)) ORDER BY a.id),'[]') FROM request_attachments a WHERE a.order_id=work_orders.id) AS attachments,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+class RequestAttachment(Input):
+    name:str=Field(min_length=1,max_length=180)
+    content:str=Field(max_length=2800000)
+def attachment_list(c,i):
+    return c.execute("SELECT id,name,octet_length(content) AS size FROM request_attachments WHERE order_id=%s ORDER BY id",(i,)).fetchall()
+def validate_attachments(items):
+    from PIL import Image
+    import re
+    result=[]
+    total=0
+    for a in items:
+        name=re.sub(r'[^\w. -]','_',a.name).strip(". ")
+        try:
+            raw=base64.b64decode(a.content,validate=True)
+            total+=len(raw)
+            if not raw or total>2000000 or not name:raise ValueError()
+            ext=name.lower().rsplit(".",1)[-1]
+            if ext=="pdf":
+                if not raw.startswith(b"%PDF-"):raise ValueError()
+            elif ext in ("jpg","jpeg","png"):
+                with Image.open(io.BytesIO(raw)) as im:
+                    if im.format!=("PNG" if ext=="png" else "JPEG") or im.width*im.height>16000000:raise ValueError()
+                    im.verify()
+            else:raise ValueError()
+            result.append((name,raw))
+        except (ValueError,OSError,Image.DecompressionBombError):raise HTTPException(422,"Anexo inválido. Use JPG, PNG ou PDF; máximo de 2 MB no total.")
+    return result
+def attachment_response(c,i,j):
+    from urllib.parse import quote
+    r=c.execute("SELECT name,content FROM request_attachments WHERE order_id=%s AND id=%s",(i,j)).fetchone()
+    if not r:raise HTTPException(404,"Anexo inexistente")
+    return StreamingResponse(iter([bytes(r["content"])]),media_type="application/octet-stream",headers={"Content-Disposition":"attachment; filename*=UTF-8''"+quote(r["name"],safe=""),"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+@router.get("/orders/{i}/attachments/{j}")
+def internal_attachment(i:int,j:int,u=Depends(current)):
+    with db() as c:
+        get(c,u,i)
+        return attachment_response(c,i,j)
+@router.get("/portal/orders/{i}/attachments/{j}")
+def portal_attachment(i:int,j:int,authorization:str=Header(default="")):
+    if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
+    with db() as c:
+        p=c.execute("SELECT * FROM portal_tokens WHERE token_hash=%s AND expires_at>now()",(digest(authorization[7:]),)).fetchone()
+        if not p:raise HTTPException(401,"Link inválido")
+        if not c.execute("SELECT id FROM work_orders WHERE id=%s AND company_id=%s AND customer_id=%s",(i,p["company_id"],p["customer_id"])).fetchone():raise HTTPException(404,"OS inexistente")
+        return attachment_response(c,i,j)
 class PortalRequest(Input):
+    attachments:list[RequestAttachment]=Field(default_factory=list,max_length=5)
     site_id:int|None=Field(default=None,gt=0)
     new_site_name:str=Field(default="",max_length=160)
     new_site_address:str=Field(default="",max_length=500)
@@ -322,6 +369,8 @@ def portal_request(d:PortalRequest,authorization:str=Header(default="")):
         if equipment_type and not c.execute("SELECT id FROM catalog WHERE company_id=%s AND category='equipment' AND name=%s",(cid,equipment_type)).fetchone():raise HTTPException(422,"Tipo de equipamento inválido")
         r=c.execute("""INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,request_source,requester_name,requested_equipment_type)
         VALUES(%s,%s,%s,%s,%s,%s,%s,'normal','portal',%s,%s) RETURNING id,status""",(cid,customer,site_id,d.equipment_id,d.title,d.description,d.kind,d.requester_name,equipment_type)).fetchone()
+        for name,raw in validate_attachments(d.attachments):
+            c.execute("INSERT INTO request_attachments(order_id,name,content) VALUES(%s,%s,%s)",(r["id"],name,raw))
         return r
 
 @router.get("/operations/equipment/{i}/qr")
