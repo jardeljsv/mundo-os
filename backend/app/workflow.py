@@ -6,7 +6,7 @@ from decimal import Decimal
 from datetime import datetime, date
 import csv, io, re, base64, smtplib, os
 from email.message import EmailMessage
-from app.main import db,current
+from app.main import db,current,access
 
 router=APIRouter(prefix="/api")
 def migrate(c):
@@ -87,7 +87,7 @@ def listing(c,u):
     b.amount,b.discount,b.due_date,b.paid_at FROM work_orders w JOIN customers cu ON cu.id=w.customer_id
     JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
     LEFT JOIN billing b ON b.order_id=w.id WHERE w.company_id=%s"""+where+" ORDER BY w.id DESC",(u["company_id"],*params)).fetchall()
-    if u["role"] not in ("admin","finance"):
+    if not (u["role"] in ("admin","finance") and access(u,"finance")):
         for r in rows:
             for k in ("amount","discount","due_date","paid_at"):r.pop(k,None)
     return rows
@@ -97,7 +97,7 @@ def orders(u=Depends(current)):
 @router.get("/technicians")
 def technicians(u=Depends(current)):
     require(u,"admin","supervisor")
-    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND 'technician'=ANY(COALESCE(roles,ARRAY[role])) AND active ORDER BY name",(u["company_id"],)).fetchall()
+    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND ('technician'=ANY(COALESCE(roles,ARRAY[role])) OR EXISTS(SELECT 1 FROM custom_profiles p WHERE p.company_id=users.company_id AND p.base_role='technician' AND 'orders'=ANY(p.modules) AND ('custom:'||p.id::text)=ANY(COALESCE(users.roles,ARRAY[users.role])))) AND active ORDER BY name",(u["company_id"],)).fetchall()
 @router.post("/orders",status_code=201)
 def create(d:Order,u=Depends(current)):
     require(u,"admin","supervisor")
@@ -111,9 +111,9 @@ def create(d:Order,u=Depends(current)):
 def detail(i:int,u=Depends(current)):
     with db() as c:
         row=get(c,u,i)
-        row["billing"]=c.execute("SELECT * FROM billing WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","finance") else None
+        row["billing"]=c.execute("SELECT * FROM billing WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","finance") and access(u,"finance") else None
         row["events"]=c.execute("SELECT e.action,e.detail,e.created_at,u.name AS actor FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.order_id=%s AND e.company_id=%s ORDER BY e.id",(i,u["company_id"])).fetchall()
-        if u["role"] not in ("admin","finance"):
+        if not (u["role"] in ("admin","finance") and access(u,"finance")):
             for e in row["events"]:
                 if e["action"] in ("billed","paid"):e["detail"]=""
         return row
@@ -122,7 +122,7 @@ def assign(i:int,d:Assign,u=Depends(current)):
     require(u,"admin","supervisor")
     with db() as c:
         row=get(c,u,i,True);state(row,"open","assigned")
-        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND 'technician'=ANY(COALESCE(roles,ARRAY[role])) AND active",(u["company_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico inválido")
+        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND ('technician'=ANY(COALESCE(roles,ARRAY[role])) OR EXISTS(SELECT 1 FROM custom_profiles p WHERE p.company_id=users.company_id AND p.base_role='technician' AND 'orders'=ANY(p.modules) AND ('custom:'||p.id::text)=ANY(COALESCE(users.roles,ARRAY[users.role])))) AND active",(u["company_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico inválido")
         c.execute("UPDATE work_orders SET technician_id=%s,scheduled_at=COALESCE(%s,scheduled_at),status='assigned' WHERE id=%s",(d.technician_id,d.scheduled_at,i));event(c,u,i,"assigned",str(d.technician_id))
     return {"ok":True}
 @router.post("/orders/{i}/start")
@@ -214,7 +214,7 @@ def report_data(c,u,start=None,end=None,status=None,technician=None,customer=Non
     all_rows=listing(c,u)
     def day(r):return r["created_at"].astimezone(tz).date()
     rows=[r for r in all_rows if (not start or day(r)>=start) and (not end or day(r)<=end) and (not status or r["status"]==status) and (not technician or r["technician"]==technician) and (not customer or r["customer"]==customer)]
-    money=u["role"] in ("admin","finance")
+    money=u["role"] in ("admin","finance") and access(u,"finance")
     counts=dict(Counter(r["status"] for r in rows))
     def grouped(key):return [{"name":k,"count":v} for k,v in Counter(r[key] or "Não informado" for r in rows).most_common()]
     def net(r):return (r.get("amount") or Decimal(0))-(r.get("discount") or Decimal(0))

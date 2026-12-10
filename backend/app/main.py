@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from pydantic import BaseModel, Field
 from typing import Literal
 
@@ -33,10 +33,12 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
+        c.execute("""CREATE TABLE IF NOT EXISTS custom_profiles(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('supervisor','technician','finance')),modules text[] NOT NULL,UNIQUE(company_id,name))""")
+        c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS default_profile text")
         c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS roles text[]")
         c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS active_role text")
         c.execute("UPDATE users SET roles=ARRAY[role] WHERE roles IS NULL")
-        c.execute("UPDATE sessions s SET active_role=u.role FROM users u WHERE s.user_id=u.id AND s.active_role IS NULL")
+        c.execute("UPDATE sessions s SET active_role=COALESCE(u.default_profile,u.role) FROM users u WHERE s.user_id=u.id AND s.active_role IS NULL")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS legal_name text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS tax_id text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS state_registration text NOT NULL DEFAULT ''")
@@ -80,15 +82,56 @@ class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
     password: str = Field(min_length=1,max_length=128)
 
-Role=Literal["admin","supervisor","technician","finance"]
+BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro"}
+COMMON=["orders","agenda","reports","customers","sites","equipment","catalog"]
+MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit"],"technician":COMMON,"finance":COMMON+["finance"]}
+Role=str
+def available_profiles(c,cid):
+    rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
+    rows += [{"id":"custom:"+str(r["id"]),"name":r["name"],"base_role":r["base_role"],"modules":r["modules"],"builtin":False} for r in c.execute("SELECT * FROM custom_profiles WHERE company_id=%s ORDER BY name",(cid,)).fetchall()]
+    return {r["id"]:r for r in rows}
+def access(u,module):
+    return module in u.get("modules",MODULES.get(u["role"],[]))
+def profile_guard(u,request):
+    if request is None or u["active_profile"] in BUILTINS:return
+    path=request.url.path.removeprefix("/api/")
+    parts=path.split("/")
+    if path in ("me","me/profile","logout","dashboard"):return
+    first=parts[0]
+    required=[]
+    if first=="records" and len(parts)>1:required=[parts[1]]
+    elif first=="reports":required=["reports"]
+    elif first=="audit":required=["audit"]
+    elif first=="technicians":required=["orders"]
+    elif first=="orders":
+        if len(parts)>2 and (parts[2] in ("bill","pay") or (u["role"]=="finance" and parts[2] in ("quote","message","warranty") and request.method!="GET")):required=["finance"]
+        elif request.method=="POST" and len(parts)==1:required=["orders"]
+        else:required=["orders","finance"] if len(parts)<=2 or (len(parts)>2 and parts[2] in ("pdf","operations","attachments","message")) else ["orders"]
+    elif first=="operations" and len(parts)>1:
+        key=parts[1]
+        required={"dashboard":["agenda","orders"],"catalogs":["inventory","checklists","orders","finance"],"inventory":["inventory"],"templates":["checklists"],"contracts":["contracts"],"portal":["portalAdmin"],"equipment":["equipment"]}.get(key,[])
+    if not required or not any(access(u,m) for m in required):raise HTTPException(403,"Módulo não autorizado para o perfil ativo")
+
+class ProfileDefinition(BaseModel):
+    name:str=Field(min_length=2,max_length=100)
+    base_role:Literal["supervisor","technician","finance"]
+    modules:list[str]=Field(min_length=1,max_length=20)
+
+def validate_definition(d):
+    if d.name.strip().casefold() in {n.casefold() for n in BUILTINS.values()}:raise HTTPException(422,"Nome reservado")
+    if len(d.name.strip())<2 or not set(d.modules)<=set(MODULES[d.base_role]):raise HTTPException(422,"Permissões incompatíveis com o perfil base")
+    return list(dict.fromkeys(d.modules))
+
 class Profiles(BaseModel):
     role: Role
-    roles: list[Role]|None = Field(default=None,min_length=1,max_length=4)
+    roles: list[Role]|None = Field(default=None,min_length=1,max_length=40)
 
-def profile_values(data):
+def profile_values(data,c,cid):
     roles=list(dict.fromkeys(data.roles if data.roles is not None else [data.role]))
     if data.role not in roles:raise HTTPException(422,"O perfil padrão deve estar entre os perfis atribuídos")
-    return roles
+    available=available_profiles(c,cid)
+    if any(r not in available for r in roles):raise HTTPException(422,"Perfil inexistente nesta empresa")
+    return roles,available[data.role]["base_role"]
 
 class SwitchProfile(BaseModel):
     role: Role
@@ -97,7 +140,7 @@ class NewUser(Login):
     name: str = Field(min_length=2,max_length=120)
     password: str = Field(min_length=12,max_length=128)
     role: Role
-    roles: list[Role]|None = Field(default=None,min_length=1,max_length=4)
+    roles: list[Role]|None = Field(default=None,min_length=1,max_length=40)
 
 class Company(BaseModel):
     name: str = Field(min_length=2,max_length=120)
@@ -117,13 +160,18 @@ class Company(BaseModel):
     state: str | None = Field(default=None,max_length=2)
     logo: str | None = Field(default=None,max_length=400000)
 
-def current(authorization: str = Header(default="")):
+def current(authorization: str = Header(default=""),request:Request=None):
     if not authorization.startswith("Bearer "):
         raise HTTPException(401,"Sessão inválida")
     with db() as c:
-        u = c.execute("""SELECT u.id,u.name,u.email,CASE WHEN s.active_role=ANY(COALESCE(u.roles,ARRAY[u.role])) THEN s.active_role ELSE u.role END AS role,COALESCE(u.roles,ARRAY[u.role]) AS roles,u.role AS default_role,u.company_id,c.name AS company FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active""",(digest(authorization[7:]),)).fetchone()
+        u = c.execute("""SELECT u.id,u.name,u.email,CASE WHEN s.active_role=ANY(COALESCE(u.roles,ARRAY[u.role])) THEN s.active_role ELSE COALESCE(u.default_profile,u.role) END AS role,COALESCE(u.roles,ARRAY[u.role]) AS roles,COALESCE(u.default_profile,u.role) AS default_role,u.company_id,c.name AS company FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active""",(digest(authorization[7:]),)).fetchone()
     if not u:
         raise HTTPException(401,"Sessão inválida")
+    with db() as c: available=available_profiles(c,u["company_id"])
+    active=available.get(u["role"])
+    if not active:raise HTTPException(401,"Perfil indisponível")
+    u["active_profile"]=active["id"];u["role"]=active["base_role"];u["modules"]=active["modules"];u["profile_names"]={k:available[k]["name"] for k in u["roles"] if k in available}
+    profile_guard(u,request)
     return u
 
 def admin(u=Depends(current)):
@@ -153,7 +201,7 @@ def login(data: Login):
         c.execute("DELETE FROM login_limits WHERE email=%s",(email,))
         c.execute("DELETE FROM sessions WHERE expires_at<=now()")
         token=secrets.token_urlsafe(32)
-        c.execute("INSERT INTO sessions(token_hash,user_id,expires_at,active_role) VALUES(%s,%s,now()+interval '8 hours',%s)",(digest(token),u["id"],u["role"]))
+        c.execute("INSERT INTO sessions(token_hash,user_id,expires_at,active_role) VALUES(%s,%s,now()+interval '8 hours',%s)",(digest(token),u["id"],u["default_profile"] or u["role"]))
     return {"token":token}
 
 @app.get("/api/me")
@@ -177,28 +225,54 @@ def logout(authorization: str=Header(default=""),u=Depends(current)):
 @app.get("/api/users")
 def users(u=Depends(admin)):
     with db() as c:
-        return c.execute("SELECT id,name,email,role,COALESCE(roles,ARRAY[role]) AS roles,active FROM users WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+        return c.execute("SELECT id,name,email,COALESCE(default_profile,role) AS role,COALESCE(roles,ARRAY[role]) AS roles,active FROM users WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
 
 @app.post("/api/users",status_code=201)
 def add_user(data:NewUser,u=Depends(admin)):
     try:
         with db() as c:
-            return c.execute("INSERT INTO users(company_id,name,email,password_hash,role,roles) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id,name,email,role,roles",(u["company_id"],data.name.strip(),data.email.strip().lower(),password_hash(data.password),data.role,profile_values(data))).fetchone()
+            roles,base=profile_values(data,c,u["company_id"])
+            return c.execute("INSERT INTO users(company_id,name,email,password_hash,role,roles,default_profile) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id,name,email,COALESCE(default_profile,role) AS role,roles",(u["company_id"],data.name.strip(),data.email.strip().lower(),password_hash(data.password),base,roles,data.role)).fetchone()
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409,"E-mail já cadastrado")
 
 @app.put("/api/users/{i}/profiles")
 def update_profiles(i:int,data:Profiles,u=Depends(admin)):
-    roles=profile_values(data)
     with db() as c:
+        roles,base=profile_values(data,c,u["company_id"])
         # Serialize changes to administrator grants for this company.
         c.execute("SELECT id FROM companies WHERE id=%s FOR UPDATE",(u["company_id"],))
         row=c.execute("SELECT id,COALESCE(roles,ARRAY[role]) AS roles FROM users WHERE id=%s AND company_id=%s FOR UPDATE",(i,u["company_id"])).fetchone()
         if not row:raise HTTPException(404,"Usuário inexistente")
         if i==u["id"] and "admin" not in roles:raise HTTPException(422,"Não é possível remover seu próprio perfil administrador")
-        c.execute("UPDATE users SET role=%s,roles=%s WHERE id=%s",(data.role,roles,i))
+        c.execute("UPDATE users SET role=%s,roles=%s,default_profile=%s WHERE id=%s",(base,roles,data.role,i))
         c.execute("UPDATE sessions SET active_role=NULL WHERE user_id=%s AND active_role IS NOT NULL AND NOT (active_role=ANY(%s::text[]))",(i,roles))
     return {"ok":True,"roles":roles,"role":data.role}
+
+@app.get("/api/profiles")
+def profiles(u=Depends(admin)):
+    with db() as c:return list(available_profiles(c,u["company_id"]).values())
+
+@app.post("/api/profiles",status_code=201)
+def create_profile(data:ProfileDefinition,u=Depends(admin)):
+    modules=validate_definition(data)
+    try:
+        with db() as c:
+            r=c.execute("INSERT INTO custom_profiles(company_id,name,base_role,modules) VALUES(%s,%s,%s,%s) RETURNING id",(u["company_id"],data.name.strip(),data.base_role,modules)).fetchone()
+            return {"id":"custom:"+str(r["id"])}
+    except psycopg.errors.UniqueViolation:raise HTTPException(409,"Nome de perfil já cadastrado")
+
+@app.put("/api/profiles/{i}")
+def edit_profile(i:int,data:ProfileDefinition,u=Depends(admin)):
+    modules=validate_definition(data)
+    try:
+        with db() as c:
+            row=c.execute("SELECT base_role FROM custom_profiles WHERE id=%s AND company_id=%s FOR UPDATE",(i,u["company_id"])).fetchone()
+            if not row:raise HTTPException(404,"Perfil inexistente")
+            if row["base_role"]!=data.base_role:raise HTTPException(422,"Crie outro perfil para alterar a função base")
+            c.execute("UPDATE custom_profiles SET name=%s,modules=%s WHERE id=%s",(data.name.strip(),modules,i))
+        return {"ok":True}
+    except psycopg.errors.UniqueViolation:raise HTTPException(409,"Nome de perfil já cadastrado")
 
 @app.get("/api/company")
 def read_company(u=Depends(admin)):
@@ -300,7 +374,7 @@ def check_refs(c,resource,values,cid):
 @app.get("/api/dashboard")
 def dashboard(u=Depends(current)):
     with db() as c:
-        return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment")}
+        return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if access(u,t)}
 
 @app.get("/api/records/{resource}")
 def records(resource:str,u=Depends(current)):

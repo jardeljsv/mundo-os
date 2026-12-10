@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter,Depends,HTTPException,Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel,Field,ConfigDict
-from app.main import db,current
+from app.main import db,current,access
 from app.workflow import get,require,event,state,listing
 router=APIRouter(prefix="/api")
 def migrate(c):
@@ -91,7 +91,9 @@ def catalogs(u=Depends(current)):
     with db() as c:
         cid=u["company_id"]
         result={"templates":c.execute("SELECT * FROM checklist_templates WHERE company_id=%s ORDER BY kind,item",(cid,)).fetchall(),"inventory":c.execute("SELECT * FROM inventory WHERE company_id=%s ORDER BY name",(cid,)).fetchall()}
-        if u["role"] not in ("admin","finance","supervisor"):
+        if not (access(u,"orders") or access(u,"finance") or access(u,"checklists")):result["templates"]=[]
+        if not (access(u,"orders") or access(u,"finance") or access(u,"inventory")):result["inventory"]=[]
+        if u["role"] not in ("admin","finance","supervisor") or (u["role"]=="finance" and not access(u,"finance")):
             for r in result["inventory"]:r.pop("price",None)
         return result
 @router.post("/operations/templates")
@@ -118,8 +120,8 @@ def order_ops(i:int,u=Depends(current)):
         row=get(c,u,i)
         templates=c.execute("""SELECT t.id,t.item,a.answer,a.note FROM checklist_templates t LEFT JOIN checklist_answers a ON a.template_id=t.id AND a.order_id=%s WHERE t.company_id=%s AND t.kind IN (%s,'Todos') ORDER BY t.id""",(i,u["company_id"],(c.execute("SELECT kind FROM equipment WHERE id=%s",(row["equipment_id"],)).fetchone() or {}).get("kind",""))).fetchall()
         materials=c.execute("SELECT * FROM order_materials WHERE order_id=%s",(i,)).fetchall()
-        quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"]!="technician" else None
-        if u["role"]=="technician":
+        quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"]!="technician" and (u["role"]!="finance" or access(u,"finance")) else None
+        if u["role"]=="technician" or (u["role"]=="finance" and not access(u,"finance")):
             for r in materials:r.pop("unit_price",None)
         return {"attachments":attachment_list(c,i),"templates":templates,"materials":materials,"quote":quote,"evidence":c.execute("SELECT id,kind,caption,created_at FROM evidence WHERE order_id=%s ORDER BY id",(i,)).fetchall(),"warranties":c.execute("SELECT * FROM warranties WHERE order_id=%s",(i,)).fetchall(),"started_at":row["started_at"],"finished_at":row["finished_at"],"visit_note":row["visit_note"]}
 @router.post("/orders/{i}/evidence")
