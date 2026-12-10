@@ -27,10 +27,15 @@ async def lifespan(app):
 CREATE TABLE IF NOT EXISTS users(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), name text NOT NULL, email text UNIQUE NOT NULL, password_hash text NOT NULL, role text NOT NULL CHECK(role IN ('admin','supervisor','technician','finance')), active boolean NOT NULL DEFAULT true);
 CREATE TABLE IF NOT EXISTS sessions(token_hash text PRIMARY KEY, user_id bigint NOT NULL REFERENCES users(id), expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS login_limits(email text PRIMARY KEY, attempts integer NOT NULL, until_at timestamptz NOT NULL);
+
+CREATE TABLE IF NOT EXISTS customers(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), name text NOT NULL, document text NOT NULL DEFAULT '', email text NOT NULL DEFAULT '', phone text NOT NULL DEFAULT '', kind text NOT NULL CHECK(kind IN ('PF','PJ')), UNIQUE(company_id,id));
+CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, customer_id bigint NOT NULL, name text NOT NULL, address text NOT NULL, UNIQUE(company_id,id), FOREIGN KEY(company_id,customer_id) REFERENCES customers(company_id,id));
+CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
+CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -62,7 +67,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.2.0"}
+    return {"status":"ok","database":"ok","version":"0.3.0"}
 
 @app.post("/api/login")
 def login(data: Login):
@@ -111,3 +116,93 @@ def company(data:Company,u=Depends(admin)):
     with db() as c:
         c.execute("UPDATE companies SET name=%s WHERE id=%s",(data.name.strip(),u["company_id"]))
     return {"ok":True}
+
+from pydantic import ConfigDict
+from typing import Annotated
+Short = Annotated[str, Field(max_length=160)]
+Required = Annotated[str, Field(min_length=1,max_length=160)]
+class Record(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+class Customer(Record):
+    name: Required
+    kind: Literal["PF","PJ"]
+    document: Short = ""
+    email: Short = ""
+    phone: Short = ""
+class Site(Record):
+    customer_id: int = Field(gt=0)
+    name: Required
+    address: Annotated[str, Field(min_length=1,max_length=500)]
+class Equipment(Record):
+    site_id: int = Field(gt=0)
+    name: Required
+    kind: Required
+    brand: Short = ""
+    model: Short = ""
+    serial: Short = ""
+    location: Short = ""
+class Catalog(Record):
+    category: Literal["equipment","brand","service"]
+    name: Required
+
+def operational(u=Depends(current)):
+    if u["role"] not in ("admin","supervisor"):
+        raise HTTPException(403,"Acesso restrito")
+    return u
+
+models={"customers":Customer,"sites":Site,"equipment":Equipment,"catalog":Catalog}
+defaults=["Câmera CFTV","Alarme","DVR / NVR","Sensor","Controle de acesso","Interfone","Rede","Fonte / nobreak","Outros"]
+def seed(c,company_id):
+    for name in defaults:
+        c.execute("INSERT INTO catalog(company_id,category,name) VALUES(%s,'equipment',%s) ON CONFLICT DO NOTHING",(company_id,name))
+def table(resource):
+    if resource not in models:
+        raise HTTPException(404,"Cadastro inexistente")
+    return resource
+def validated(resource,data):
+    from pydantic import ValidationError
+    try:
+        return models[resource].model_validate(data).model_dump()
+    except ValidationError:
+        raise HTTPException(422,"Verifique os campos obrigatórios e seus limites")
+def check_refs(c,resource,values,cid):
+    ref={"sites":("customers","customer_id"),"equipment":("sites","site_id")}.get(resource)
+    if ref and not c.execute(f"SELECT id FROM {ref[0]} WHERE company_id=%s AND id=%s",(cid,values[ref[1]])).fetchone():
+        raise HTTPException(422,"Vínculo inválido")
+    if resource=="equipment":
+        seed(c,cid)
+        if not c.execute("SELECT id FROM catalog WHERE company_id=%s AND category='equipment' AND name=%s",(cid,values["kind"])).fetchone():
+            raise HTTPException(422,"Tipo de equipamento inválido")
+@app.get("/api/dashboard")
+def dashboard(u=Depends(current)):
+    with db() as c:
+        return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment")}
+
+@app.get("/api/records/{resource}")
+def records(resource:str,u=Depends(current)):
+    t=table(resource)
+    with db() as c:
+        if t=="catalog": seed(c,u["company_id"])
+        return c.execute(f"SELECT * FROM {t} WHERE company_id=%s ORDER BY name,id",(u["company_id"],)).fetchall()
+@app.post("/api/records/{resource}",status_code=201)
+def create_record(resource:str,data:dict,u=Depends(operational)):
+    t=table(resource); values=validated(t,data); cid=u["company_id"]
+    if t=="catalog" and u["role"]!="admin": raise HTTPException(403,"Acesso restrito")
+    try:
+        with db() as c:
+            check_refs(c,t,values,cid)
+            cols=", ".join(values)
+            placeholders=", ".join(["%s"]*(len(values)+1))
+            return c.execute(f"INSERT INTO {t}(company_id,{cols}) VALUES({placeholders}) RETURNING *",(cid,*values.values())).fetchone()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409,"Cadastro duplicado")
+@app.put("/api/records/{resource}/{record_id}")
+def edit_record(resource:str,record_id:int,data:dict,u=Depends(operational)):
+    t=table(resource); values=validated(t,data); cid=u["company_id"]
+    if t=="catalog": raise HTTPException(403,"Cadastros auxiliares não podem ser renomeados nesta versão")
+    with db() as c:
+        check_refs(c,t,values,cid)
+        assignments=", ".join(k+"=%s" for k in values)
+        result=c.execute(f"UPDATE {t} SET {assignments} WHERE company_id=%s AND id=%s RETURNING *",(*values.values(),cid,record_id)).fetchone()
+        if not result: raise HTTPException(404,"Registro inexistente")
+        return result
