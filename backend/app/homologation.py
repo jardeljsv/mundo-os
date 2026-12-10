@@ -132,6 +132,15 @@ def main():
     check("Link WhatsApp sem envio",req(path+"/message",a,{"channel":"whatsapp","message":"TESTE NÃO ENVIAR"})["url"].startswith("https://wa.me/"))
     check("Teste WhatsApp manual",req("/communications/test",a,{"channel":"whatsapp","recipient":"5561000000000"})["url"].startswith("https://wa.me/"))
     req("/communications/test",a,{"channel":"email","recipient":"hml@example.invalid"},expected=503)
+    portal_email=f"solicitante-{RUN}@example.invalid"
+    req("/operations/portal/accounts",a,{"customer_id":customer,"name":"Solicitante HML","email":portal_email,"password":PASSWORD},expected=201)
+    portal_login=req("/portal/login",body={"email":portal_email,"password":PASSWORD})["token"]
+    request={"site_id":site,"equipment_id":equipment,"title":"Solicitação HML","description":"Abertura pelo portal","requester_name":"Solicitante HML"}
+    req("/portal/requests",portal_login,{**request,"site_id":999999999},expected=422)
+    new_id=req("/portal/requests",portal_login,request,expected=201)["id"]
+    check("Solicitação aparece na fila",req(f"/orders/{new_id}",a)["request_source"]=="portal")
+    req("/portal/logout",portal_login,{})
+    req("/portal",portal_login,expected=401)
     portal=req("/operations/portal",a,{"customer_id":customer,"days":1})["token"]
     check("Portal filtra cliente",any(r["id"]==oid for r in req("/portal",portal)["orders"]))
     check("PDF portal",req(f"/portal/orders/{oid}/pdf",portal,binary=True).startswith(b"%PDF"))

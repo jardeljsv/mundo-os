@@ -10,6 +10,8 @@ from app.workflow import get,require,event,state,listing
 router=APIRouter(prefix="/api")
 def migrate(c):
     c.execute("""
+    ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS request_source text NOT NULL DEFAULT 'internal';
+    ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS requester_name text NOT NULL DEFAULT '';
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS started_at timestamptz;
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS finished_at timestamptz;
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS visit_note text NOT NULL DEFAULT '';
@@ -22,6 +24,7 @@ def migrate(c):
     CREATE TABLE IF NOT EXISTS contracts(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint REFERENCES companies(id),customer_id bigint REFERENCES customers(id),site_id bigint REFERENCES sites(id),equipment_id bigint REFERENCES equipment(id),name text NOT NULL,starts date NOT NULL,ends date NOT NULL,monthly numeric(12,2) NOT NULL,interval_days int NOT NULL,next_date date NOT NULL,active boolean DEFAULT true);
     CREATE TABLE IF NOT EXISTS contract_runs(contract_id bigint REFERENCES contracts(id),due date,order_id bigint REFERENCES work_orders(id),PRIMARY KEY(contract_id,due));
     CREATE TABLE IF NOT EXISTS warranties(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,order_id bigint REFERENCES work_orders(id),description text NOT NULL,expires date NOT NULL);
+    CREATE TABLE IF NOT EXISTS portal_accounts(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),customer_id bigint NOT NULL REFERENCES customers(id),name text NOT NULL,email text UNIQUE NOT NULL,password_hash text NOT NULL,active boolean NOT NULL DEFAULT true);
     CREATE TABLE IF NOT EXISTS portal_tokens(token_hash text PRIMARY KEY,company_id bigint REFERENCES companies(id),customer_id bigint REFERENCES customers(id),expires_at timestamptz NOT NULL,created_at timestamptz DEFAULT now());
     """)
 class Input(BaseModel):
@@ -225,6 +228,52 @@ def portal_revoke(customer_id:int,u=Depends(current)):
     manager(u)
     with db() as c:c.execute("DELETE FROM portal_tokens WHERE company_id=%s AND customer_id=%s",(u["company_id"],customer_id))
     return {"ok":True}
+class PortalAccount(Input):
+    customer_id:int=Field(gt=0)
+    name:str=Field(min_length=2,max_length=160)
+    email:str=Field(min_length=3,max_length=254)
+    password:str=Field(min_length=12,max_length=128)
+class PortalLogin(Input):
+    email:str=Field(min_length=3,max_length=254)
+    password:str=Field(min_length=1,max_length=128)
+@router.get("/operations/portal/accounts")
+def portal_accounts(u=Depends(current)):
+    manager(u)
+    with db() as c:return c.execute("SELECT a.id,a.name,a.email,a.active,c.name AS customer FROM portal_accounts a JOIN customers c ON c.id=a.customer_id WHERE a.company_id=%s ORDER BY a.name",(u["company_id"],)).fetchall()
+@router.post("/operations/portal/accounts",status_code=201)
+def portal_account(d:PortalAccount,u=Depends(current)):
+    manager(u)
+    from app.main import password_hash
+    import psycopg
+    email=d.email.lower()
+    if "@" not in email:raise HTTPException(422,"E-mail inválido")
+    try:
+        with db() as c:
+            if not c.execute("SELECT id FROM customers WHERE company_id=%s AND id=%s",(u["company_id"],d.customer_id)).fetchone():raise HTTPException(404,"Cliente inexistente")
+            return c.execute("INSERT INTO portal_accounts(company_id,customer_id,name,email,password_hash) VALUES(%s,%s,%s,%s,%s) RETURNING id",(u["company_id"],d.customer_id,d.name,email,password_hash(d.password))).fetchone()
+    except psycopg.errors.UniqueViolation:raise HTTPException(409,"E-mail já cadastrado no portal")
+@router.post("/portal/login")
+def portal_login(d:PortalLogin):
+    from app.main import verify
+    email=d.email.lower();key="portal:"+email
+    with db() as c:
+        c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",(key,))
+        limit=c.execute("SELECT attempts FROM login_limits WHERE email=%s AND until_at>now()",(key,)).fetchone()
+        if limit and limit["attempts"]>=5:raise HTTPException(429,"Aguarde 15 minutos")
+        a=c.execute("SELECT * FROM portal_accounts WHERE email=%s AND active",(email,)).fetchone()
+        if not a or not verify(d.password,a["password_hash"]):
+            c.execute("""INSERT INTO login_limits VALUES(%s,1,now()+interval '15 minutes') ON CONFLICT(email) DO UPDATE SET attempts=CASE WHEN login_limits.until_at>now() THEN login_limits.attempts+1 ELSE 1 END,until_at=CASE WHEN login_limits.until_at>now() THEN login_limits.until_at ELSE now()+interval '15 minutes' END""",(key,))
+            c.commit();raise HTTPException(401,"Credenciais inválidas")
+        c.execute("DELETE FROM login_limits WHERE email=%s",(key,))
+        token=secrets.token_urlsafe(32)
+        c.execute("INSERT INTO portal_tokens(token_hash,company_id,customer_id,expires_at) VALUES(%s,%s,%s,now()+interval '8 hours')",(digest(token),a["company_id"],a["customer_id"]))
+    return {"token":token}
+@router.post("/portal/logout")
+def portal_logout(authorization:str=Header(default="")):
+    if not authorization.startswith("Bearer "):raise HTTPException(401,"Sessão inválida")
+    with db() as c:c.execute("DELETE FROM portal_tokens WHERE token_hash=%s",(digest(authorization[7:]),))
+    return {"ok":True}
+
 @router.get("/portal")
 def portal(authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
@@ -232,7 +281,31 @@ def portal(authorization:str=Header(default="")):
         p=c.execute("SELECT * FROM portal_tokens WHERE token_hash=%s AND expires_at>now()",(digest(authorization[7:]),)).fetchone()
         if not p:raise HTTPException(401,"Link expirado ou inválido")
         args=(p["company_id"],p["customer_id"])
-        return {"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+        return {"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+class PortalRequest(Input):
+    site_id:int=Field(gt=0)
+    equipment_id:int|None=None
+    title:str=Field(min_length=3,max_length=160)
+    description:str=Field(min_length=5,max_length=4000)
+    requester_name:str=Field(min_length=2,max_length=160)
+    kind:Literal["corretiva","preventiva","instalacao","vistoria"]="corretiva"
+
+@router.post("/portal/requests",status_code=201)
+def portal_request(d:PortalRequest,authorization:str=Header(default="")):
+    if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
+    with db() as c:
+        p=c.execute("SELECT * FROM portal_tokens WHERE token_hash=%s AND expires_at>now()",(digest(authorization[7:]),)).fetchone()
+        if not p:raise HTTPException(401,"Link expirado ou inválido")
+        cid,customer=p["company_id"],p["customer_id"]
+        c.execute("SELECT id FROM customers WHERE company_id=%s AND id=%s FOR UPDATE",(cid,customer))
+        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,d.site_id)).fetchone():raise HTTPException(422,"Local inválido")
+        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento inválido")
+        count=c.execute("SELECT count(*) AS n FROM work_orders WHERE company_id=%s AND customer_id=%s AND request_source='portal' AND created_at>now()-interval '24 hours'",(cid,customer)).fetchone()["n"]
+        if count>=10:raise HTTPException(429,"Limite diário de solicitações atingido")
+        r=c.execute("""INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,request_source,requester_name)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,'normal','portal',%s) RETURNING id,status""",(cid,customer,d.site_id,d.equipment_id,d.title,d.description,d.kind,d.requester_name)).fetchone()
+        return r
+
 @router.get("/operations/equipment/{i}/qr")
 def qr(i:int,u=Depends(current)):
     import qrcode

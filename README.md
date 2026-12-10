@@ -29,3 +29,5 @@ Equipamentos: escolha do cliente, filtro de locais por cliente, seleção autom�
 
 ## 1.1.0 — homologação integrada
 Agenda em lista por dia, indicadores operacionais, fotos JPEG/PNG, checklist, materiais consumidos com baixa de estoque, orçamento registrado pelo operador, contratos por local com recorrência em dias (scheduler), garantia por OS, portal por link temporário revogável e QR de identificação. Backup: `sh scripts/backup.sh` (inclui fotos no banco). Para automatizar, agende cron `0 2 * * * cd /opt/mundo-os-app && sh scripts/backup.sh`. Não há envio automático de cobrança de contratos, emissão fiscal, aprovação autônoma de orçamento pelo cliente, calendário gráfico, leitura nativa de QR nesta entrega. Homologação e HTTPS pendentes; não use links ou dados reais em HTTP.
+
+Portal solicitante: admin/supervisor criam conta vinculada ao cliente, acesso /portal com e-mail/senha, ou link temporário. Solicitação cria OS aberta, com origem portal e nome informado pelo solicitante. Limite de 10 por cliente em 24h. Sem envio automático de mensagens. HTTPS obrigatório para uso real.

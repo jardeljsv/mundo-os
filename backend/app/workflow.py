@@ -82,7 +82,7 @@ def scope(u):
     return "",()
 def listing(c,u):
     where,params=scope(u)
-    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,
+    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.request_source,w.requester_name,
     cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,
     b.amount,b.discount,b.due_date,b.paid_at FROM work_orders w JOIN customers cu ON cu.id=w.customer_id
     JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
