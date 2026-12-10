@@ -17,6 +17,7 @@ services:
     build: ./backend
     environment:
       DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SMTP_ALLOWED_HOSTS: ${SMTP_ALLOWED_HOSTS:-smtp.hostinger.com,smtp.gmail.com,smtp.office365.com,smtp-mail.outlook.com,smtp.zoho.com,smtp.mailgun.org,smtp.sendgrid.net}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_FROM: ${SMTP_FROM:-}

@@ -191,22 +191,13 @@ def message(i:int,d:Message,u=Depends(current)):
     require(u,"admin","supervisor","finance")
     with db() as c:
         row=get(c,u,i);customer=c.execute("SELECT email,phone FROM customers WHERE company_id=%s AND id=%s",(u["company_id"],row["customer_id"])).fetchone()
+        from app.communications import settings,smtp_send,whatsapp_send
+        s=settings(c,u["company_id"])
         if d.channel=="whatsapp":
-            from urllib.parse import quote
-            phone=re.sub(r"\D","",customer["phone"])
-            if len(phone) in (10,11):phone="55"+phone
-            if not 12<=len(phone)<=15:raise HTTPException(422,"Telefone inválido")
-            event(c,u,i,"whatsapp_link","Link preparado; envio manual não confirmado")
-            return {"url":"https://wa.me/"+phone+"?text="+quote(d.message)}
-        if not os.getenv("SMTP_HOST") or not os.getenv("SMTP_FROM"):raise HTTPException(503,"SMTP não configurado")
-        if not customer["email"] or "\n" in customer["email"] or "\r" in customer["email"]:raise HTTPException(422,"E-mail inválido")
-        m=EmailMessage();m["From"]=os.environ["SMTP_FROM"];m["To"]=customer["email"];m["Subject"]=f"Mundo OS #{i}";m.set_content(d.message)
-        try:
-            with smtplib.SMTP(os.environ["SMTP_HOST"],int(os.getenv("SMTP_PORT","587")),timeout=10) as smtp:
-                smtp.starttls()
-                if os.getenv("SMTP_USER"):smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
-                smtp.send_message(m)
-        except (OSError,smtplib.SMTPException):raise HTTPException(502,"Falha ao enviar e-mail")
+            result=whatsapp_send(s,customer["phone"],d.message)
+            event(c,u,i,"whatsapp_link" if result.get("manual") else "whatsapp_accepted","Envio manual não confirmado" if result.get("manual") else "Aceito pela API; entrega não confirmada")
+            return result
+        smtp_send(s,customer["email"],f"Mundo OS #{i}",d.message)
         event(c,u,i,"email_sent")
     return {"ok":True}
 @router.get("/reports")

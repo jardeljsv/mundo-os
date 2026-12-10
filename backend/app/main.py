@@ -35,9 +35,11 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
 """)
         from app.workflow import migrate
         migrate(c)
+        from app.communications import migrate as migrate_communications
+        migrate_communications(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.1", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.2", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -69,7 +71,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.9.1"}
+    return {"status":"ok","database":"ok","version":"0.9.2"}
 
 @app.post("/api/login")
 def login(data: Login):
@@ -211,3 +213,6 @@ def edit_record(resource:str,record_id:int,data:dict,u=Depends(operational)):
 
 from app.workflow import router
 app.include_router(router)
+
+from app.communications import router as communications_router
+app.include_router(communications_router)

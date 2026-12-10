@@ -12,3 +12,8 @@ Admin/supervisor abrem e distribuem OS. Técnico atribuído inicia e coleta assi
 
 ## 0.9.1
 Coleta obrigatória de duas assinaturas manuscritas nas novas soluções técnicas. PDF autenticado por OS, com identificação, solução, assinaturas e aprovação. OS anteriores permanecem intactas e mostram assinatura não registrada quando ausente. Devolução ao técnico exige novas assinaturas.
+
+## Comunicação por empresa
+Menu Administração > Comunicação, exclusivo do admin. Configure SMTP (465 SSL ou 587 STARTTLS), número de WhatsApp, modo manual ou Meta Cloud (Phone Number ID e token). O número é validado contra a Meta no envio. Mensagens livres exigem janela de atendimento de 24h; templates não implementados. O modo manual usa a conta do navegador e não confirma envio. Credenciais criptografadas com chave derivada de DB_PASSWORD; preserve a senha do banco ou reconfigure credenciais após rotação. SMTP usa allowlist SMTP_ALLOWED_HOSTS; outros servidores exigem inclusão no .env da VPS. Configuração SMTP legada de ambiente não é compartilhada entre empresas: cadastre no menu. Use HTTPS.
+
+Versão 0.9.2: configurações de comunicação por empresa.
