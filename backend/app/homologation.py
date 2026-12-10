@@ -31,7 +31,7 @@ def req(path,token=None,body=None,method=None,expected=200,binary=False):
     if binary:return raw
     return json.loads(raw) if raw else None
 def create_tenant(suffix):
-    email=f"admin-{suffix}-{RUN}@example.invalid"
+    email=f"admin-{suffix}-{RUN}@example.invalid".lower()
     with db() as c:
         cid=c.execute("INSERT INTO companies(name) VALUES(%s) RETURNING id",("HML AUTOMATICA "+RUN+" "+suffix,)).fetchone()["id"]
         c.execute("INSERT INTO users(company_id,name,email,password_hash,role) VALUES(%s,%s,%s,%s,'admin')",(cid,"Admin HML",email,password_hash(PASSWORD)))
