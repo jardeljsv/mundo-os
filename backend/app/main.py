@@ -117,7 +117,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.9.3"}
+    return {"status":"ok","database":"ok","version":app.version}
 
 @app.post("/api/login")
 def login(data: Login):
