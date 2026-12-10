@@ -97,7 +97,7 @@ def orders(u=Depends(current)):
 @router.get("/technicians")
 def technicians(u=Depends(current)):
     require(u,"admin","supervisor")
-    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND role='technician' AND active ORDER BY name",(u["company_id"],)).fetchall()
+    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND 'technician'=ANY(COALESCE(roles,ARRAY[role])) AND active ORDER BY name",(u["company_id"],)).fetchall()
 @router.post("/orders",status_code=201)
 def create(d:Order,u=Depends(current)):
     require(u,"admin","supervisor")
@@ -122,7 +122,7 @@ def assign(i:int,d:Assign,u=Depends(current)):
     require(u,"admin","supervisor")
     with db() as c:
         row=get(c,u,i,True);state(row,"open","assigned")
-        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND role='technician' AND active",(u["company_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico inválido")
+        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND 'technician'=ANY(COALESCE(roles,ARRAY[role])) AND active",(u["company_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico inválido")
         c.execute("UPDATE work_orders SET technician_id=%s,scheduled_at=COALESCE(%s,scheduled_at),status='assigned' WHERE id=%s",(d.technician_id,d.scheduled_at,i));event(c,u,i,"assigned",str(d.technician_id))
     return {"ok":True}
 @router.post("/orders/{i}/start")

@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
+        c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS roles text[]")
+        c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS active_role text")
+        c.execute("UPDATE users SET roles=ARRAY[role] WHERE roles IS NULL")
+        c.execute("UPDATE sessions s SET active_role=u.role FROM users u WHERE s.user_id=u.id AND s.active_role IS NULL")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS legal_name text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS tax_id text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS state_registration text NOT NULL DEFAULT ''")
@@ -76,10 +80,24 @@ class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
     password: str = Field(min_length=1,max_length=128)
 
+Role=Literal["admin","supervisor","technician","finance"]
+class Profiles(BaseModel):
+    role: Role
+    roles: list[Role]|None = Field(default=None,min_length=1,max_length=4)
+
+def profile_values(data):
+    roles=list(dict.fromkeys(data.roles if data.roles is not None else [data.role]))
+    if data.role not in roles:raise HTTPException(422,"O perfil padrão deve estar entre os perfis atribuídos")
+    return roles
+
+class SwitchProfile(BaseModel):
+    role: Role
+
 class NewUser(Login):
     name: str = Field(min_length=2,max_length=120)
     password: str = Field(min_length=12,max_length=128)
-    role: Literal["admin","supervisor","technician","finance"]
+    role: Role
+    roles: list[Role]|None = Field(default=None,min_length=1,max_length=4)
 
 class Company(BaseModel):
     name: str = Field(min_length=2,max_length=120)
@@ -103,7 +121,7 @@ def current(authorization: str = Header(default="")):
     if not authorization.startswith("Bearer "):
         raise HTTPException(401,"Sessão inválida")
     with db() as c:
-        u = c.execute("""SELECT u.id,u.name,u.email,u.role,u.company_id,c.name AS company FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active""",(digest(authorization[7:]),)).fetchone()
+        u = c.execute("""SELECT u.id,u.name,u.email,CASE WHEN s.active_role=ANY(COALESCE(u.roles,ARRAY[u.role])) THEN s.active_role ELSE u.role END AS role,COALESCE(u.roles,ARRAY[u.role]) AS roles,u.role AS default_role,u.company_id,c.name AS company FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active""",(digest(authorization[7:]),)).fetchone()
     if not u:
         raise HTTPException(401,"Sessão inválida")
     return u
@@ -135,12 +153,20 @@ def login(data: Login):
         c.execute("DELETE FROM login_limits WHERE email=%s",(email,))
         c.execute("DELETE FROM sessions WHERE expires_at<=now()")
         token=secrets.token_urlsafe(32)
-        c.execute("INSERT INTO sessions VALUES(%s,%s,now()+interval '8 hours')",(digest(token),u["id"]))
+        c.execute("INSERT INTO sessions(token_hash,user_id,expires_at,active_role) VALUES(%s,%s,now()+interval '8 hours',%s)",(digest(token),u["id"],u["role"]))
     return {"token":token}
 
 @app.get("/api/me")
 def me(u=Depends(current)):
     return u
+
+@app.post("/api/me/profile")
+def switch_profile(data:SwitchProfile,authorization:str=Header(default=""),u=Depends(current)):
+    with db() as c:
+        row=c.execute("SELECT role,COALESCE(roles,ARRAY[role]) AS roles FROM users WHERE id=%s AND company_id=%s AND active FOR UPDATE",(u["id"],u["company_id"])).fetchone()
+        if not row or data.role not in row["roles"]:raise HTTPException(403,"Perfil não atribuído")
+        c.execute("UPDATE sessions SET active_role=%s WHERE token_hash=%s AND user_id=%s",(data.role,digest(authorization[7:]),u["id"]))
+    return current(authorization)
 
 @app.post("/api/logout")
 def logout(authorization: str=Header(default=""),u=Depends(current)):
@@ -151,15 +177,28 @@ def logout(authorization: str=Header(default=""),u=Depends(current)):
 @app.get("/api/users")
 def users(u=Depends(admin)):
     with db() as c:
-        return c.execute("SELECT id,name,email,role,active FROM users WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+        return c.execute("SELECT id,name,email,role,COALESCE(roles,ARRAY[role]) AS roles,active FROM users WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
 
 @app.post("/api/users",status_code=201)
 def add_user(data:NewUser,u=Depends(admin)):
     try:
         with db() as c:
-            return c.execute("INSERT INTO users(company_id,name,email,password_hash,role) VALUES(%s,%s,%s,%s,%s) RETURNING id,name,email,role",(u["company_id"],data.name.strip(),data.email.strip().lower(),password_hash(data.password),data.role)).fetchone()
+            return c.execute("INSERT INTO users(company_id,name,email,password_hash,role,roles) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id,name,email,role,roles",(u["company_id"],data.name.strip(),data.email.strip().lower(),password_hash(data.password),data.role,profile_values(data))).fetchone()
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409,"E-mail já cadastrado")
+
+@app.put("/api/users/{i}/profiles")
+def update_profiles(i:int,data:Profiles,u=Depends(admin)):
+    roles=profile_values(data)
+    with db() as c:
+        # Serialize changes to administrator grants for this company.
+        c.execute("SELECT id FROM companies WHERE id=%s FOR UPDATE",(u["company_id"],))
+        row=c.execute("SELECT id,COALESCE(roles,ARRAY[role]) AS roles FROM users WHERE id=%s AND company_id=%s FOR UPDATE",(i,u["company_id"])).fetchone()
+        if not row:raise HTTPException(404,"Usuário inexistente")
+        if i==u["id"] and "admin" not in roles:raise HTTPException(422,"Não é possível remover seu próprio perfil administrador")
+        c.execute("UPDATE users SET role=%s,roles=%s WHERE id=%s",(data.role,roles,i))
+        c.execute("UPDATE sessions SET active_role=NULL WHERE user_id=%s AND active_role IS NOT NULL AND NOT (active_role=ANY(%s::text[]))",(i,roles))
+    return {"ok":True,"roles":roles,"role":data.role}
 
 @app.get("/api/company")
 def read_company(u=Depends(admin)):
