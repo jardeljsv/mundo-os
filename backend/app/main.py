@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
-        c.execute("""CREATE TABLE IF NOT EXISTS custom_profiles(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('supervisor','technician','finance')),modules text[] NOT NULL,UNIQUE(company_id,name))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS custom_profiles(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance')),modules text[] NOT NULL,UNIQUE(company_id,name))""")
+        c.execute("ALTER TABLE custom_profiles DROP CONSTRAINT IF EXISTS custom_profiles_base_role_check")
+        c.execute("ALTER TABLE custom_profiles ADD CONSTRAINT custom_profiles_base_role_check CHECK(base_role IN ('admin','supervisor','technician','finance'))")
+        c.execute("""CREATE TABLE IF NOT EXISTS standard_profile_settings(company_id bigint NOT NULL REFERENCES companies(id),profile_id text NOT NULL, name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance')),modules text[] NOT NULL,PRIMARY KEY(company_id,profile_id))""")
         c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS default_profile text")
         c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS roles text[]")
         c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS active_role text")
@@ -91,17 +94,24 @@ Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
     rows += [{"id":"custom:"+str(r["id"]),"name":r["name"],"base_role":r["base_role"],"modules":r["modules"],"builtin":False} for r in c.execute("SELECT * FROM custom_profiles WHERE company_id=%s ORDER BY name",(cid,)).fetchall()]
+    overrides={r["profile_id"]:r for r in c.execute("SELECT * FROM standard_profile_settings WHERE company_id=%s",(cid,)).fetchall()}
+    for r in rows:
+        if r["id"] in overrides:
+            v=overrides[r["id"]];r.update(name=v["name"],base_role=v["base_role"],modules=v["modules"],configured=True)
+        r["base_modules"]=MODULES
+        r["available_modules"]=MODULES[r["base_role"]] if r["id"]=="admin" else [m for m in MODULES[r["base_role"]] if m not in ("users","profiles")]
     return {r["id"]:r for r in rows}
 def access(u,module):
     return module in u.get("modules",MODULES.get(u["role"],[]))
 def profile_guard(u,request):
-    if request is None or u["active_profile"] in BUILTINS:return
+    if request is None or (u["active_profile"] in BUILTINS and not u.get("configured")):return
     path=request.url.path.removeprefix("/api/")
     parts=path.split("/")
     if path in ("me","me/profile","logout","dashboard"):return
     first=parts[0]
     required=[]
-    if first=="records" and len(parts)>1:required=[parts[1]]
+    if first in ("users","profiles","company","communications","integrations"):required=[first]
+    elif first=="records" and len(parts)>1:required=[parts[1]]
     elif first=="reports":required=["reports"]
     elif first=="audit":required=["audit"]
     elif first=="technicians":required=["orders"]
@@ -116,13 +126,17 @@ def profile_guard(u,request):
 
 class ProfileDefinition(BaseModel):
     name:str=Field(min_length=2,max_length=100)
-    base_role:Literal["supervisor","technician","finance"]
-    modules:list[str]=Field(min_length=1,max_length=20)
+    base_role:Literal["admin","supervisor","technician","finance"]
+    modules:list[str]=Field(default_factory=list,max_length=20)
 
-def validate_definition(d):
-    if d.name.strip().casefold() in {n.casefold() for n in BUILTINS.values()}:raise HTTPException(422,"Nome reservado")
+def validate_definition(d,profile_id=None):
     if len(d.name.strip())<2 or not set(d.modules)<=set(MODULES[d.base_role]):raise HTTPException(422,"Permissões incompatíveis com o perfil base")
+    if profile_id=="admin":
+        if d.base_role!="admin" or not {"users","profiles"}<=set(d.modules):raise HTTPException(422,"Mantenha Usuários e Perfis no Administrador para evitar perda de acesso")
+    elif set(d.modules)&{"users","profiles"}:raise HTTPException(422,"Gestão de usuários e perfis reservada ao Administrador padrão")
     return list(dict.fromkeys(d.modules))
+def unique_profile_name(c,cid,name,exclude=None):
+    if any(p["id"]!=exclude and p["name"].casefold()==name.strip().casefold() for p in available_profiles(c,cid).values()):raise HTTPException(409,"Nome de perfil já cadastrado")
 
 class Profiles(BaseModel):
     role: Role
@@ -172,7 +186,7 @@ def current(authorization: str = Header(default=""),request:Request=None):
     with db() as c: available=available_profiles(c,u["company_id"])
     active=available.get(u["role"])
     if not active:raise HTTPException(401,"Perfil indisponível")
-    u["active_profile"]=active["id"];u["role"]=active["base_role"];u["modules"]=active["modules"];u["profile_names"]={k:available[k]["name"] for k in u["roles"] if k in available}
+    u["configured"]=active.get("configured",False);u["active_profile"]=active["id"];u["role"]=active["base_role"];u["modules"]=active["modules"];u["profile_names"]={k:available[k]["name"] for k in u["roles"] if k in available}
     profile_guard(u,request)
     return u
 
@@ -260,19 +274,26 @@ def create_profile(data:ProfileDefinition,u=Depends(admin)):
     modules=validate_definition(data)
     try:
         with db() as c:
+            c.execute("SELECT id FROM companies WHERE id=%s FOR UPDATE",(u["company_id"],))
+            unique_profile_name(c,u["company_id"],data.name)
             r=c.execute("INSERT INTO custom_profiles(company_id,name,base_role,modules) VALUES(%s,%s,%s,%s) RETURNING id",(u["company_id"],data.name.strip(),data.base_role,modules)).fetchone()
             return {"id":"custom:"+str(r["id"])}
     except psycopg.errors.UniqueViolation:raise HTTPException(409,"Nome de perfil já cadastrado")
 
 @app.put("/api/profiles/{i}")
-def edit_profile(i:int,data:ProfileDefinition,u=Depends(admin)):
-    modules=validate_definition(data)
+def edit_profile(i:str,data:ProfileDefinition,u=Depends(admin)):
+    profile_id=i if i in BUILTINS or i.startswith("custom:") else "custom:"+i
+    modules=validate_definition(data,profile_id)
     try:
         with db() as c:
-            row=c.execute("SELECT base_role FROM custom_profiles WHERE id=%s AND company_id=%s FOR UPDATE",(i,u["company_id"])).fetchone()
-            if not row:raise HTTPException(404,"Perfil inexistente")
-            if row["base_role"]!=data.base_role:raise HTTPException(422,"Crie outro perfil para alterar a função base")
-            c.execute("UPDATE custom_profiles SET name=%s,modules=%s WHERE id=%s",(data.name.strip(),modules,i))
+            cid=u["company_id"]
+            c.execute("SELECT id FROM companies WHERE id=%s FOR UPDATE",(cid,))
+            if profile_id not in available_profiles(c,cid):raise HTTPException(404,"Perfil inexistente")
+            unique_profile_name(c,cid,data.name,profile_id)
+            if profile_id in BUILTINS:
+                c.execute("INSERT INTO standard_profile_settings(company_id,profile_id,name,base_role,modules) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(company_id,profile_id) DO UPDATE SET name=excluded.name,base_role=excluded.base_role,modules=excluded.modules",(cid,profile_id,data.name.strip(),data.base_role,modules))
+            else:
+                c.execute("UPDATE custom_profiles SET name=%s,base_role=%s,modules=%s WHERE company_id=%s AND id=%s",(data.name.strip(),data.base_role,modules,cid,int(profile_id.split(":")[1])))
         return {"ok":True}
     except psycopg.errors.UniqueViolation:raise HTTPException(409,"Nome de perfil já cadastrado")
 

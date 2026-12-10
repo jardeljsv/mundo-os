@@ -58,6 +58,11 @@ def main():
     supervisor=roles["supervisor0"][1];tid,tech=roles["technician1"];finance=roles["finance2"][1];other=roles["technician3"][1]
     check("Quatro perfis e isolamento",len(req("/users",a))==5 and len(req("/users",b))==1)
     req("/users",tech,expected=403)
+    req("/profiles/technician",a,{"name":"Técnico HML","base_role":"technician","modules":["orders"]},method="PUT")
+    check("Perfil padrão editado",req("/me",tech)["profile_names"]["technician"]=="Técnico HML")
+    req("/reports",tech,expected=403)
+    req("/profiles/admin",a,{"name":"Administrador","base_role":"admin","modules":["reports"]},method="PUT",expected=422)
+    req("/profiles/technician",a,{"name":"Técnico","base_role":"technician","modules":["orders","agenda","reports","customers","sites","equipment","catalog"]},method="PUT")
     req(f"/users/{tid}/profiles",b,{"role":"technician","roles":["technician","supervisor"]},method="PUT",expected=404)
     req(f"/users/{tid}/profiles",tech,{"role":"admin","roles":["admin"]},method="PUT",expected=403)
     req(f"/users/{tid}/profiles",a,{"role":"finance","roles":["technician"]},method="PUT",expected=422)

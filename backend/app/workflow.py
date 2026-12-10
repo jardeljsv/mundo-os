@@ -6,7 +6,7 @@ from decimal import Decimal
 from datetime import datetime, date
 import csv, io, re, base64, smtplib, os
 from email.message import EmailMessage
-from app.main import db,current,access
+from app.main import db,current,access,available_profiles
 
 router=APIRouter(prefix="/api")
 def migrate(c):
@@ -94,10 +94,12 @@ def listing(c,u):
 @router.get("/orders")
 def orders(u=Depends(current)):
     with db() as c:return listing(c,u)
+def technician_profiles(c,cid):
+    return [p["id"] for p in available_profiles(c,cid).values() if p["base_role"]=="technician" and "orders" in p["modules"]]
 @router.get("/technicians")
 def technicians(u=Depends(current)):
     require(u,"admin","supervisor")
-    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND ('technician'=ANY(COALESCE(roles,ARRAY[role])) OR EXISTS(SELECT 1 FROM custom_profiles p WHERE p.company_id=users.company_id AND p.base_role='technician' AND 'orders'=ANY(p.modules) AND ('custom:'||p.id::text)=ANY(COALESCE(users.roles,ARRAY[users.role])))) AND active ORDER BY name",(u["company_id"],)).fetchall()
+    with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND COALESCE(roles,ARRAY[role]) && %s::text[] AND active ORDER BY name",(u["company_id"],technician_profiles(c,u["company_id"]))).fetchall()
 @router.post("/orders",status_code=201)
 def create(d:Order,u=Depends(current)):
     require(u,"admin","supervisor")
@@ -122,7 +124,7 @@ def assign(i:int,d:Assign,u=Depends(current)):
     require(u,"admin","supervisor")
     with db() as c:
         row=get(c,u,i,True);state(row,"open","assigned")
-        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND ('technician'=ANY(COALESCE(roles,ARRAY[role])) OR EXISTS(SELECT 1 FROM custom_profiles p WHERE p.company_id=users.company_id AND p.base_role='technician' AND 'orders'=ANY(p.modules) AND ('custom:'||p.id::text)=ANY(COALESCE(users.roles,ARRAY[users.role])))) AND active",(u["company_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico inválido")
+        if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND COALESCE(roles,ARRAY[role]) && %s::text[] AND active",(u["company_id"],d.technician_id,technician_profiles(c,u["company_id"]))).fetchone():raise HTTPException(422,"Técnico inválido")
         c.execute("UPDATE work_orders SET technician_id=%s,scheduled_at=COALESCE(%s,scheduled_at),status='assigned' WHERE id=%s",(d.technician_id,d.scheduled_at,i));event(c,u,i,"assigned",str(d.technician_id))
     return {"ok":True}
 @router.post("/orders/{i}/start")
