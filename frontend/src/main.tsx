@@ -8,8 +8,20 @@ type Row={id:number,[key:string]:any};
 type Field={key:string,label:string,options?:{value:string,label:string}[],type?:string,required?:boolean};
 const titles:Record<string,string>={orders:"Ordens de serviço",finance:"Financeiro",reports:"Relatórios",audit:"Auditoria",dashboard:"Visão geral",customers:"Clientes",sites:"Locais de atendimento",equipment:"Equipamentos",catalog:"Cadastros auxiliares",users:"Usuários",company:"Empresa"};
 const descriptors:Record<string,string>={customers:"Gerencie pessoas físicas e jurídicas.",sites:"Organize os endereços e unidades de cada cliente.",equipment:"Inventário dos ativos instalados.",catalog:"Tipos de equipamento, fabricantes e serviços.",users:"Controle o acesso da equipe.",company:"Identidade do ambiente."};
-const icons:Record<string,string>={dashboard:"M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",customers:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-4 M16 3a4 4 0 0 1 0 8",sites:"M3 21h18 M5 21V5h14v16 M9 9h2 M13 9h2 M9 13h2 M13 13h2",equipment:"M3 7h13v10H3z M16 10l5-3v10l-5-3",catalog:"M4 5h16 M4 12h16 M4 19h16",users:"M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2",company:"M12 2l9 5v10l-9 5-9-5V7z M12 7v10 M7 12h10"};
-function Icon({name}:{name:string}){return <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={icons[name]||icons.catalog}/></svg>}
+const icons:Record<string,string>={
+  "dashboard": "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  "orders": "M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3 M9 3h6v4H9z M8 13l2 2 5-5 M8 18h8",
+  "finance": "M20 8V5H5a2 2 0 0 0 0 4h16v12H5a2 2 0 0 1-2-2V7 M21 12h-6a2 2 0 0 0 0 4h6 M16 14h.01",
+  "reports": "M3 3v18h18 M7 17v-4h3v4z M12 17V9h3v8z M17 17V5h3v12z",
+  "audit": "M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11z M8.5 12l2.5 2.5 4.5-5",
+  "customers": "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-4 M16 3a4 4 0 0 1 0 8",
+  "sites": "M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0z M12 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  "equipment": "M3 7h13v10H3z M16 10l5-3v10l-5-3 M7 17v4h5",
+  "catalog": "M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M17 13v8 M13 17h8",
+  "users": "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M3 21v-2a5 5 0 0 1 5-5h4 M17 14l4 2v3c0 2-4 3-4 3s-4-1-4-3v-3z",
+  "company": "M3 22h18 M5 22V3h10v19 M15 10h4v12 M8 7h4 M8 11h4 M8 15h4 M9 22v-3h2v3"
+};
+function Icon({name}:{name:string}){return <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{flexShrink:0}}><path d={icons[name]||icons.catalog}/></svg>}
 function App(){
  const [token,T]=useState(""),[me,M]=useState<User|null>(null),[error,E]=useState(""),[page,P]=useState("dashboard"),[data,D]=useState<Record<string,Row[]>>({}),[stats,S]=useState<Record<string,number>>({}),[editing,X]=useState<Row|null>(null),[show,F]=useState(false),[query,Q]=useState(""),[busy,B]=useState(false),[notice,N]=useState("");
  const writable=me?.role==="admin"||me?.role==="supervisor";
