@@ -114,6 +114,7 @@ def detail(i:int,u=Depends(current)):
     with db() as c:
         row=get(c,u,i)
         row["billing"]=c.execute("SELECT * FROM billing WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","finance") and access(u,"finance") else None
+        row["quote"]=c.execute("SELECT status,labor,materials,discount FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","finance") and access(u,"finance") else None
         row["events"]=c.execute("SELECT e.action,e.detail,e.created_at,u.name AS actor,CASE WHEN e.action='assigned' THEN (SELECT t.name FROM users t WHERE t.company_id=e.company_id AND t.id::text=e.detail) END AS assigned_technician FROM order_events e JOIN users u ON u.id=e.actor_id WHERE e.order_id=%s AND e.company_id=%s ORDER BY e.id",(i,u["company_id"])).fetchall()
         if not (u["role"] in ("admin","finance") and access(u,"finance")):
             for e in row["events"]:
@@ -177,7 +178,8 @@ def bill(i:int,d:Bill,u=Depends(current)):
     with db() as c:
         row=get(c,u,i,True);state(row,"finance","billed")
         q=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone()
-        if q and (q["status"]!="approved" or d.amount!=q["labor"]+q["materials"] or d.discount!=q["discount"]):raise HTTPException(422,"Cobrança deve corresponder ao orçamento aprovado")
+        if q and q["status"]!="approved":raise HTTPException(422,"Orçamento pendente ou recusado. Registre o aceite do cliente antes da cobrança.")
+        if q and (d.amount!=q["labor"]+q["materials"] or d.discount!=q["discount"]):raise HTTPException(422,"O valor bruto e o desconto devem ser iguais aos do orçamento aprovado.")
         c.execute("""INSERT INTO billing(order_id,amount,discount,due_date,notes) VALUES(%s,%s,%s,%s,%s)
         ON CONFLICT(order_id) DO UPDATE SET amount=excluded.amount,discount=excluded.discount,due_date=excluded.due_date,notes=excluded.notes""",(i,d.amount,d.discount,d.due_date,d.notes))
         transition(c,i,"billed");event(c,u,i,"billed",f"Valor {d.amount}; desconto {d.discount}")
