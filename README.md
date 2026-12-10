@@ -17,3 +17,6 @@ Coleta obrigatória de duas assinaturas manuscritas nas novas soluções técnic
 Menu Administração > Comunicação, exclusivo do admin. Configure SMTP (465 SSL ou 587 STARTTLS), número de WhatsApp, modo manual ou Meta Cloud (Phone Number ID e token). O número é validado contra a Meta no envio. Mensagens livres exigem janela de atendimento de 24h; templates não implementados. O modo manual usa a conta do navegador e não confirma envio. Credenciais criptografadas com chave derivada de DB_PASSWORD; preserve a senha do banco ou reconfigure credenciais após rotação. SMTP usa allowlist SMTP_ALLOWED_HOSTS; outros servidores exigem inclusão no .env da VPS. Configuração SMTP legada de ambiente não é compartilhada entre empresas: cadastre no menu. Use HTTPS.
 
 Versão 0.9.2: configurações de comunicação por empresa.
+
+## 0.9.3
+Administração > Empresa: identificação fiscal, contatos, endereço e logomarca PNG/JPG. Dados atuais da empresa aparecem nos PDFs de OS, inclusive anteriores quando gerados novamente. Migração aditiva preserva cadastros; não há snapshot histórico do cabeçalho.

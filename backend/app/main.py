@@ -33,13 +33,28 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS legal_name text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS tax_id text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS state_registration text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS municipal_registration text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS email text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS website text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS postal_code text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS street text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS street_number text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS complement text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS district text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS logo text NOT NULL DEFAULT ''")
         from app.workflow import migrate
         migrate(c)
         from app.communications import migrate as migrate_communications
         migrate_communications(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.2", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.3", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -52,6 +67,21 @@ class NewUser(Login):
 
 class Company(BaseModel):
     name: str = Field(min_length=2,max_length=120)
+    legal_name: str | None = Field(default=None,max_length=160)
+    tax_id: str | None = Field(default=None,max_length=160)
+    state_registration: str | None = Field(default=None,max_length=160)
+    municipal_registration: str | None = Field(default=None,max_length=160)
+    phone: str | None = Field(default=None,max_length=160)
+    email: str | None = Field(default=None,max_length=160)
+    website: str | None = Field(default=None,max_length=160)
+    postal_code: str | None = Field(default=None,max_length=160)
+    street: str | None = Field(default=None,max_length=240)
+    street_number: str | None = Field(default=None,max_length=160)
+    complement: str | None = Field(default=None,max_length=160)
+    district: str | None = Field(default=None,max_length=160)
+    city: str | None = Field(default=None,max_length=160)
+    state: str | None = Field(default=None,max_length=2)
+    logo: str | None = Field(default=None,max_length=400000)
 
 def current(authorization: str = Header(default="")):
     if not authorization.startswith("Bearer "):
@@ -71,7 +101,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.9.2"}
+    return {"status":"ok","database":"ok","version":"0.9.3"}
 
 @app.post("/api/login")
 def login(data: Login):
@@ -115,10 +145,31 @@ def add_user(data:NewUser,u=Depends(admin)):
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409,"E-mail já cadastrado")
 
+@app.get("/api/company")
+def read_company(u=Depends(admin)):
+    with db() as c:
+        return c.execute("SELECT * FROM companies WHERE id=%s",(u["company_id"],)).fetchone()
+
 @app.patch("/api/company")
 def company(data:Company,u=Depends(admin)):
+    import base64,io
+    from PIL import Image
+    values={k:v.strip() for k,v in data.model_dump(exclude_none=True).items()}
+    if len(values["name"])<2:raise HTTPException(422,"Nome inválido")
+    if values.get("state"):values["state"]=values["state"].upper()
+    if values.get("logo"):
+        try:
+            raw=base64.b64decode(values["logo"].split(",",1)[1],validate=True)
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.format not in ("PNG","JPEG") or max(im.size)>3000 or len(raw)>300000:raise ValueError()
+                im.thumbnail((600,250))
+                out=io.BytesIO();im.convert("RGBA").save(out,format="PNG")
+                if len(out.getvalue())>300000:raise ValueError()
+                values["logo"]="data:image/png;base64,"+base64.b64encode(out.getvalue()).decode()
+        except (ValueError,OSError,IndexError,Image.DecompressionBombError):raise HTTPException(422,"Logomarca inválida: use PNG ou JPG de até 300 KB")
     with db() as c:
-        c.execute("UPDATE companies SET name=%s WHERE id=%s",(data.name.strip(),u["company_id"]))
+        assignments=",".join(k+"=%s" for k in values)
+        c.execute(f"UPDATE companies SET {assignments} WHERE id=%s",(*values.values(),u["company_id"]))
     return {"ok":True}
 
 from pydantic import ConfigDict
