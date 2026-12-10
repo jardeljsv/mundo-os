@@ -299,8 +299,10 @@ def edit_profile(i:str,data:ProfileDefinition,u=Depends(admin)):
 
 @app.get("/api/company")
 def read_company(u=Depends(admin)):
+    from fastapi.responses import JSONResponse
     with db() as c:
-        return c.execute("SELECT * FROM companies WHERE id=%s",(u["company_id"],)).fetchone()
+        row=c.execute("SELECT * FROM companies WHERE id=%s",(u["company_id"],)).fetchone()
+    return JSONResponse(row,headers={"Cache-Control":"no-store"})
 
 @app.patch("/api/company")
 def company(data:Company,u=Depends(admin)):
@@ -321,8 +323,10 @@ def company(data:Company,u=Depends(admin)):
         except (ValueError,OSError,IndexError,Image.DecompressionBombError):raise HTTPException(422,"Logomarca inválida: use PNG ou JPG de até 300 KB")
     with db() as c:
         assignments=",".join(k+"=%s" for k in values)
-        c.execute(f"UPDATE companies SET {assignments} WHERE id=%s",(*values.values(),u["company_id"]))
-    return {"ok":True}
+        saved=c.execute(f"UPDATE companies SET {assignments} WHERE id=%s RETURNING id,logo",(*values.values(),u["company_id"])).fetchone()
+        if not saved:raise HTTPException(404,"Empresa inexistente")
+        c.commit()
+    return {"ok":True,"logo_saved":bool(saved["logo"])}
 
 from pydantic import ConfigDict
 from typing import Annotated

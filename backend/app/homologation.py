@@ -50,6 +50,10 @@ def main():
     check("Isolamento das empresas",req("/me",a)["company_id"]==cid and req("/me",b)["company_id"]==cid2)
     req("/company",a,{"name":"HML AUTOMATICA "+RUN,"legal_name":"Empresa fictícia","tax_id":"TESTE","phone":"000000000","email":"hml@example.invalid","city":"Brasília","state":"DF","logo":image_data()},method="PATCH")
     check("Cadastro da empresa",req("/company",a)["legal_name"]=="Empresa fictícia")
+    saved_logo=req("/company",a)["logo"]
+    check("Logomarca persistida no banco",saved_logo.startswith("data:image/png;base64,"))
+    req("/company",a,{"name":"HML AUTOMATICA "+RUN},method="PATCH")
+    check("Edição sem logo preserva imagem",req("/company",a)["logo"]==saved_logo)
     roles={}
     for role in ("supervisor","technician","finance","technician"):
         suffix=role+str(len(roles));email=f"{suffix}-{RUN}@example.invalid"
