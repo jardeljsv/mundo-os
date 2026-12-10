@@ -1,2 +1,8 @@
 @import "tailwindcss";
-body { margin:0; background:#f1f5f9; color:#183044; font-family:system-ui,sans-serif; }
+body{margin:0;background:#f1f5f9;color:#183044;font-family:system-ui,sans-serif}
+.panel{background:white;border:1px solid #dbe4ed;border-radius:12px;padding:24px;display:grid;gap:16px}
+h1{font-size:1.5rem;font-weight:700}
+label{display:grid;gap:6px;font-weight:600}
+input,select{border:1px solid #a8bac9;border-radius:7px;padding:10px;width:100%;background:white;color:#183044}
+button{background:#087e76;color:white;padding:10px 16px;border-radius:7px;font-weight:600;cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #37bcb0;outline-offset:2px}
