@@ -66,9 +66,11 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         migrate(c)
         from app.communications import migrate as migrate_communications
         migrate_communications(c)
+        from app.operations import migrate as migrate_operations
+        migrate_operations(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.9.5", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -295,3 +297,6 @@ app.include_router(router)
 
 from app.communications import router as communications_router
 app.include_router(communications_router)
+
+from app.operations import router as operations_router
+app.include_router(operations_router)

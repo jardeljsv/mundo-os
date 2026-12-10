@@ -129,7 +129,7 @@ def assign(i:int,d:Assign,u=Depends(current)):
 def start(i:int,u=Depends(current)):
     require(u,"technician")
     with db() as c:
-        row=get(c,u,i,True);state(row,"assigned");transition(c,i,"in_progress");event(c,u,i,"started")
+        row=get(c,u,i,True);state(row,"assigned");c.execute("UPDATE work_orders SET status='in_progress',started_at=now(),finished_at=NULL WHERE id=%s",(i,));event(c,u,i,"started")
     return {"ok":True}
 def validate_signature(value):
     from PIL import Image
@@ -154,7 +154,7 @@ def solution(i:int,d:Solution,u=Depends(current)):
     validate_signature(d.technician_signature)
     with db() as c:
         row=get(c,u,i,True);state(row,"in_progress")
-        c.execute("UPDATE work_orders SET solution=%s,signer=%s,signature=%s,signed_at=now(),technician_signature=%s,technician_signed_at=now(),status='review' WHERE id=%s",(d.solution,d.signer,d.signature,d.technician_signature,i));event(c,u,i,"submitted")
+        c.execute("UPDATE work_orders SET solution=%s,signer=%s,signature=%s,signed_at=now(),technician_signature=%s,technician_signed_at=now(),finished_at=now(),status='review' WHERE id=%s",(d.solution,d.signer,d.signature,d.technician_signature,i));event(c,u,i,"submitted")
     return {"ok":True}
 @router.post("/orders/{i}/decision")
 def decision(i:int,d:Decision,u=Depends(current)):
@@ -174,6 +174,8 @@ def bill(i:int,d:Bill,u=Depends(current)):
     if d.discount>d.amount:raise HTTPException(422,"Desconto superior ao valor")
     with db() as c:
         row=get(c,u,i,True);state(row,"finance","billed")
+        q=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone()
+        if q and (q["status"]!="approved" or d.amount!=q["labor"]+q["materials"] or d.discount!=q["discount"]):raise HTTPException(422,"Cobrança deve corresponder ao orçamento aprovado")
         c.execute("""INSERT INTO billing(order_id,amount,discount,due_date,notes) VALUES(%s,%s,%s,%s,%s)
         ON CONFLICT(order_id) DO UPDATE SET amount=excluded.amount,discount=excluded.discount,due_date=excluded.due_date,notes=excluded.notes""",(i,d.amount,d.discount,d.due_date,d.notes))
         transition(c,i,"billed");event(c,u,i,"billed",f"Valor {d.amount}; desconto {d.discount}")
