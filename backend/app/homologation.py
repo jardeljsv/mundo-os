@@ -139,6 +139,11 @@ def main():
     req("/portal/requests",portal_login,{**request,"site_id":999999999},expected=422)
     new_id=req("/portal/requests",portal_login,request,expected=201)["id"]
     check("Solicitação aparece na fila",req(f"/orders/{new_id}",a)["request_source"]=="portal")
+    check("Tipos do catálogo no portal", "Câmera HML" in req("/portal",portal_login)["equipment_types"])
+    new_site_req={**request,"site_id":None,"equipment_id":None,"equipment_type":"Câmera HML","new_site_name":"Nova unidade HML","new_site_address":"Endereço fictício"}
+    req("/portal/requests",portal_login,{**new_site_req,"equipment_type":"Tipo inexistente"},expected=422)
+    new_site_id=req("/portal/requests",portal_login,new_site_req,expected=201)["id"]
+    check("Pedido sem ativo cadastrado",req(f"/orders/{new_site_id}",a)["requested_equipment_type"]=="Câmera HML")
     req("/portal/logout",portal_login,{})
     req("/portal",portal_login,expected=401)
     portal=req("/operations/portal",a,{"customer_id":customer,"days":1})["token"]

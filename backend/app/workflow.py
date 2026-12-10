@@ -82,7 +82,7 @@ def scope(u):
     return "",()
 def listing(c,u):
     where,params=scope(u)
-    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.request_source,w.requester_name,
+    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.request_source,w.requester_name,w.requested_equipment_type,
     cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,
     b.amount,b.discount,b.due_date,b.paid_at FROM work_orders w JOIN customers cu ON cu.id=w.customer_id
     JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
@@ -262,7 +262,7 @@ def order_pdf(i:int,u=Depends(current)):
     address=", ".join(info[k] for k in ("street","street_number","complement","district","city","state","postal_code") if info[k])
     if address:story.append(Paragraph("<b>Endereço:</b> "+txt(address),styles["Normal"]))
     story.extend([Spacer(1,12),Paragraph("Ordem de serviço #"+str(i),styles["Heading2"]),Paragraph("Situação: "+txt(status.get(row["status"],row["status"])),styles["Normal"]),Spacer(1,12)])
-    for label,value in [("Cliente",info["customer"]),("CPF/CNPJ do cliente",info["customer_document"] or None),("Contato do cliente",info["customer_contact"] or None),("Telefone do cliente",info["customer_phone"] or None),("E-mail do cliente",info["customer_email"] or None),("Local",info["site"]),("Endereço",info["address"]),("Equipamento",info["equipment"]),("Técnico",info["technician"]),("Abertura",datefmt(row["created_at"])),("Agendamento",datefmt(row["scheduled_at"])),("Tipo",row["kind"]),("Prioridade",row["priority"])]:
+    for label,value in [("Cliente",info["customer"]),("CPF/CNPJ do cliente",info["customer_document"] or None),("Contato do cliente",info["customer_contact"] or None),("Telefone do cliente",info["customer_phone"] or None),("E-mail do cliente",info["customer_email"] or None),("Local",info["site"]),("Endereço",info["address"]),("Equipamento",info["equipment"] or row.get("requested_equipment_type") or None),("Técnico",info["technician"]),("Abertura",datefmt(row["created_at"])),("Agendamento",datefmt(row["scheduled_at"])),("Tipo",row["kind"]),("Prioridade",row["priority"])]:
         story.append(Paragraph("<b>"+label+":</b> "+txt(value),styles["Normal"]))
     for label,value in [("Serviço solicitado",row["title"]),("Descrição",row["description"]),("Solução técnica",row["solution"])]:
         story.extend([Spacer(1,10),Paragraph(label,styles["Heading2"]),Paragraph(txt(value),styles["BodyText"])])

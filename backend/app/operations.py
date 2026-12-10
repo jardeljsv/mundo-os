@@ -10,6 +10,7 @@ from app.workflow import get,require,event,state,listing
 router=APIRouter(prefix="/api")
 def migrate(c):
     c.execute("""
+    ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS requested_equipment_type text NOT NULL DEFAULT '';
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS request_source text NOT NULL DEFAULT 'internal';
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS requester_name text NOT NULL DEFAULT '';
     ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS started_at timestamptz;
@@ -281,9 +282,15 @@ def portal(authorization:str=Header(default="")):
         p=c.execute("SELECT * FROM portal_tokens WHERE token_hash=%s AND expires_at>now()",(digest(authorization[7:]),)).fetchone()
         if not p:raise HTTPException(401,"Link expirado ou inválido")
         args=(p["company_id"],p["customer_id"])
-        return {"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+        from app.main import seed
+        seed(c,p["company_id"])
+        types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(p["company_id"],)).fetchall()
+        return {"equipment_types":[r["name"] for r in types],"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
 class PortalRequest(Input):
-    site_id:int=Field(gt=0)
+    site_id:int|None=Field(default=None,gt=0)
+    new_site_name:str=Field(default="",max_length=160)
+    new_site_address:str=Field(default="",max_length=500)
+    equipment_type:str=Field(default="",max_length=160)
     equipment_id:int|None=None
     title:str=Field(min_length=3,max_length=160)
     description:str=Field(min_length=5,max_length=4000)
@@ -298,12 +305,23 @@ def portal_request(d:PortalRequest,authorization:str=Header(default="")):
         if not p:raise HTTPException(401,"Link expirado ou inválido")
         cid,customer=p["company_id"],p["customer_id"]
         c.execute("SELECT id FROM customers WHERE company_id=%s AND id=%s FOR UPDATE",(cid,customer))
-        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,d.site_id)).fetchone():raise HTTPException(422,"Local inválido")
-        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento inválido")
         count=c.execute("SELECT count(*) AS n FROM work_orders WHERE company_id=%s AND customer_id=%s AND request_source='portal' AND created_at>now()-interval '24 hours'",(cid,customer)).fetchone()["n"]
         if count>=10:raise HTTPException(429,"Limite diário de solicitações atingido")
-        r=c.execute("""INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,request_source,requester_name)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,'normal','portal',%s) RETURNING id,status""",(cid,customer,d.site_id,d.equipment_id,d.title,d.description,d.kind,d.requester_name)).fetchone()
+        from app.main import seed
+        seed(c,cid)
+        site_id=d.site_id
+        if site_id is None:
+            if not d.new_site_name or not d.new_site_address or d.equipment_id is not None:raise HTTPException(422,"Informe o novo local e seu endereço")
+            site_id=c.execute("INSERT INTO sites(company_id,customer_id,name,address) VALUES(%s,%s,%s,%s) RETURNING id",(cid,customer,d.new_site_name,d.new_site_address)).fetchone()["id"]
+        elif not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,site_id)).fetchone():raise HTTPException(422,"Local inválido")
+        equipment_type=d.equipment_type
+        if d.equipment_id is not None:
+            asset=c.execute("SELECT kind FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,site_id,d.equipment_id)).fetchone()
+            if not asset or (equipment_type and asset["kind"]!=equipment_type):raise HTTPException(422,"Equipamento inválido para o tipo ou local")
+            equipment_type=asset["kind"]
+        if equipment_type and not c.execute("SELECT id FROM catalog WHERE company_id=%s AND category='equipment' AND name=%s",(cid,equipment_type)).fetchone():raise HTTPException(422,"Tipo de equipamento inválido")
+        r=c.execute("""INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,request_source,requester_name,requested_equipment_type)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,'normal','portal',%s,%s) RETURNING id,status""",(cid,customer,site_id,d.equipment_id,d.title,d.description,d.kind,d.requester_name,equipment_type)).fetchone()
         return r
 
 @router.get("/operations/equipment/{i}/qr")
