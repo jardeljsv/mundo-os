@@ -33,9 +33,11 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
+        from app.workflow import migrate
+        migrate(c)
     yield
 
-app = FastAPI(title="Mundo OS", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Mundo OS", version="0.9.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
@@ -67,7 +69,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":"0.3.0"}
+    return {"status":"ok","database":"ok","version":"0.9.0"}
 
 @app.post("/api/login")
 def login(data: Login):
@@ -206,3 +208,6 @@ def edit_record(resource:str,record_id:int,data:dict,u=Depends(operational)):
         result=c.execute(f"UPDATE {t} SET {assignments} WHERE company_id=%s AND id=%s RETURNING *",(*values.values(),cid,record_id)).fetchone()
         if not result: raise HTTPException(404,"Registro inexistente")
         return result
+
+from app.workflow import router
+app.include_router(router)
