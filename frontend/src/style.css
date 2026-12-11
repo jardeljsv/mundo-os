@@ -45,3 +45,5 @@ textarea{font:inherit;border:1px solid #cad6e2;border-radius:8px;padding:11px;mi
 .os-status-open,.os-status-assigned{background:#e5efff;color:#254e9a}.os-status-review{background:#fff0cf;color:#89550e}.os-status-finance,.os-status-billed{background:#eee8ff;color:#6243a2}
 @media(max-width:850px){.os-detail{padding:13px;gap:10px}.os-summary-grid{grid-template-columns:1fr}.os-detail>.heading h2{font-size:20px}.os-block{padding:12px}.os-signatures>div{padding:8px}.os-signatures img{height:80px}.os-signatures b{font-size:12px}.os-fold>summary{font-size:14px}.os-facts{gap:8px}}
 @media(max-width:360px){.os-signatures{grid-template-columns:1fr}}
+
+@media(max-width:850px){.workspace header{flex-wrap:wrap}.workspace header .global-search{flex:1 0 100%!important;max-width:none!important;order:3}.os-calendar{overflow-x:auto}.os-calendar>div{min-height:58px!important}.os-calendar button{font-size:10px!important;min-height:32px!important;padding:3px!important}.global-results button{min-height:44px}}

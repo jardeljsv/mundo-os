@@ -24,7 +24,7 @@ def digest(token):
 async def lifespan(app):
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS companies(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL);
-CREATE TABLE IF NOT EXISTS users(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), name text NOT NULL, email text UNIQUE NOT NULL, password_hash text NOT NULL, role text NOT NULL CHECK(role IN ('admin','supervisor','technician','finance')), active boolean NOT NULL DEFAULT true);
+CREATE TABLE IF NOT EXISTS users(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), name text NOT NULL, email text UNIQUE NOT NULL, password_hash text NOT NULL, role text NOT NULL CHECK(role IN ('admin','supervisor','technician','finance','operator')), active boolean NOT NULL DEFAULT true);
 CREATE TABLE IF NOT EXISTS sessions(token_hash text PRIMARY KEY, user_id bigint NOT NULL REFERENCES users(id), expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS login_limits(email text PRIMARY KEY, attempts integer NOT NULL, until_at timestamptz NOT NULL);
 
@@ -33,10 +33,14 @@ CREATE TABLE IF NOT EXISTS sites(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY 
 CREATE TABLE IF NOT EXISTS catalog(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id), category text NOT NULL CHECK(category IN ('equipment','brand','service')), name text NOT NULL, UNIQUE(company_id,category,name));
 CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL, site_id bigint NOT NULL, name text NOT NULL, kind text NOT NULL, brand text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', serial text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '', FOREIGN KEY(company_id,site_id) REFERENCES sites(company_id,id));
 """)
-        c.execute("""CREATE TABLE IF NOT EXISTS custom_profiles(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance')),modules text[] NOT NULL,UNIQUE(company_id,name))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS custom_profiles(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance','operator')),modules text[] NOT NULL,UNIQUE(company_id,name))""")
         c.execute("ALTER TABLE custom_profiles DROP CONSTRAINT IF EXISTS custom_profiles_base_role_check")
-        c.execute("ALTER TABLE custom_profiles ADD CONSTRAINT custom_profiles_base_role_check CHECK(base_role IN ('admin','supervisor','technician','finance'))")
-        c.execute("""CREATE TABLE IF NOT EXISTS standard_profile_settings(company_id bigint NOT NULL REFERENCES companies(id),profile_id text NOT NULL, name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance')),modules text[] NOT NULL,PRIMARY KEY(company_id,profile_id))""")
+        c.execute("ALTER TABLE custom_profiles ADD CONSTRAINT custom_profiles_base_role_check CHECK(base_role IN ('admin','supervisor','technician','finance','operator'))")
+        c.execute("""CREATE TABLE IF NOT EXISTS standard_profile_settings(company_id bigint NOT NULL REFERENCES companies(id),profile_id text NOT NULL, name text NOT NULL,base_role text NOT NULL CHECK(base_role IN ('admin','supervisor','technician','finance','operator')),modules text[] NOT NULL,PRIMARY KEY(company_id,profile_id))""")
+        c.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+        c.execute("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('admin','supervisor','technician','finance','operator'))")
+        c.execute("ALTER TABLE standard_profile_settings DROP CONSTRAINT IF EXISTS standard_profile_settings_base_role_check")
+        c.execute("ALTER TABLE standard_profile_settings ADD CONSTRAINT standard_profile_settings_base_role_check CHECK(base_role IN ('admin','supervisor','technician','finance','operator'))")
         c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS default_profile text")
         c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS roles text[]")
         c.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS active_role text")
@@ -87,9 +91,9 @@ class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
     password: str = Field(min_length=1,max_length=128)
 
-BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro"}
+BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro","operator":"Operador"}
 COMMON=["orders","agenda","reports","customers","sites","equipment","catalog"]
-MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit"],"technician":COMMON,"finance":COMMON+["finance"]}
+MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","sites","equipment"]}
 Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
@@ -104,7 +108,7 @@ def available_profiles(c,cid):
 def access(u,module):
     return module in u.get("modules",MODULES.get(u["role"],[]))
 def profile_guard(u,request):
-    if request is None or (u["active_profile"] in BUILTINS and not u.get("configured")):return
+    if request is None or (u["active_profile"] in BUILTINS and not u.get("configured") and u["role"]!="operator"):return
     path=request.url.path.removeprefix("/api/")
     parts=path.split("/")
     if path in ("me","me/profile","logout","dashboard","dashboard/overview"):return
@@ -114,7 +118,9 @@ def profile_guard(u,request):
     elif first=="records" and len(parts)>1:required=[parts[1]]
     elif first=="reports":required=["reports"]
     elif first=="audit":required=["audit"]
-    elif first=="technicians":required=["orders"]
+    elif first=="technicians":required=["orders","queues"]
+    elif first=="queues":required=["queues"] if request.method!="GET" else ["queues","orders"]
+    elif first=="search":return
     elif first=="orders":
         if len(parts)>2 and (parts[2] in ("bill","pay") or (u["role"]=="finance" and parts[2] in ("quote","message","warranty") and request.method!="GET")):required=["finance"]
         elif request.method=="POST" and len(parts)==1:required=["orders"]
@@ -126,7 +132,7 @@ def profile_guard(u,request):
 
 class ProfileDefinition(BaseModel):
     name:str=Field(min_length=2,max_length=100)
-    base_role:Literal["admin","supervisor","technician","finance"]
+    base_role:Literal["admin","supervisor","technician","finance","operator"]
     modules:list[str]=Field(default_factory=list,max_length=20)
 
 def validate_definition(d,profile_id=None):
@@ -412,6 +418,8 @@ def overview(u=Depends(current)):
     financial=role in ("admin","finance") and access(u,"finance")
     with db() as c:
         rows=listing(c,u) if operational or financial else []
+        calendar_rows=listing(c,{**u,"role":"operator"}) if role=="finance" and access(u,"agenda") else rows
+        forecast=c.execute("""SELECT COALESCE(sum(CASE WHEN b.order_id IS NOT NULL THEN b.amount-b.discount ELSE q.labor+q.materials-q.discount END),0) AS total FROM work_orders w LEFT JOIN billing b ON b.order_id=w.id LEFT JOIN quotes q ON q.order_id=w.id AND q.status=\'approved\' WHERE w.company_id=%s AND w.status<>\'paid\'""",(u["company_id"],)).fetchone()["total"] if financial else None
         records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if role=="admin" and access(u,t)}
     def day(r,key):return r[key].astimezone(tz).date() if r.get(key) else None
     def safe_row(r):
@@ -428,6 +436,8 @@ def overview(u=Depends(current)):
         "urgent":sum(r["priority"] in ("urgente","alta") for r in active) if operational else None,
         "completed":sum(r["status"] in ("finance","billed","paid") for r in scope_rows),
         "agenda":[safe_row(r) for r in today_rows[:12]] if operational else [],
+        "calendar":[safe_row(r) for r in calendar_rows if r["status"] in ("open","assigned","in_progress","review") and r.get("scheduled_at")] if operational else [],
+        "installations":sum(r["kind"]=="instalacao" and r["status"] in ("open","assigned","in_progress") and r.get("scheduled_at") is not None and r["scheduled_at"]>=now for r in calendar_rows) if operational else None,
         "queue":[safe_row(r) for r in queue[:12]] if operational else [],
         "review":[safe_row(r) for r in rows if r["status"]=="review"][:12] if operational and role in ("admin","supervisor") else [],
         "technicians":sorted([{"name":k,"count":v} for k,v in Counter(r["technician"] for r in active if r.get("technician")).items()],key=lambda x:(-x["count"],x["name"])) if operational and role in ("admin","supervisor") else []}
@@ -437,7 +447,7 @@ def overview(u=Depends(current)):
         paid=[r for r in rows if r["status"]=="paid"]
         overdue=[r for r in billed if r.get("due_date") and r["due_date"]<today]
         outstanding=sorted([r for r in rows if r["status"] in ("finance","billed")],key=lambda r:(r.get("due_date") or today,r["id"]))
-        result["finance"]={"pending":sum(r["status"]=="finance" for r in rows),"billed":len(billed),"overdue_count":len(overdue),"receivable":sum((net(r) for r in billed),Decimal(0)),"overdue":sum((net(r) for r in overdue),Decimal(0)),"received_month":sum((net(r) for r in paid if day(r,"paid_at") and day(r,"paid_at").replace(day=1)==today.replace(day=1)),Decimal(0)),"rows":[{**safe_row(r),"amount":net(r) if r.get("amount") is not None else None,"due_date":r.get("due_date")} for r in outstanding[:12]]}
+        result["finance"]={"forecast":forecast,"pending":sum(r["status"]=="finance" for r in rows),"billed":len(billed),"overdue_count":len(overdue),"receivable":sum((net(r) for r in billed),Decimal(0)),"overdue":sum((net(r) for r in overdue),Decimal(0)),"received_month":sum((net(r) for r in paid if day(r,"paid_at") and day(r,"paid_at").replace(day=1)==today.replace(day=1)),Decimal(0)),"rows":[{**safe_row(r),"amount":net(r) if r.get("amount") is not None else None,"due_date":r.get("due_date")} for r in outstanding[:12]]}
     return result
 
 @app.get("/api/dashboard")

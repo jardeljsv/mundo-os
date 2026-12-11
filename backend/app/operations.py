@@ -120,8 +120,8 @@ def order_ops(i:int,u=Depends(current)):
         row=get(c,u,i)
         templates=c.execute("""SELECT t.id,t.item,a.answer,a.note FROM checklist_templates t LEFT JOIN checklist_answers a ON a.template_id=t.id AND a.order_id=%s WHERE t.company_id=%s AND t.kind IN (%s,'Todos') ORDER BY t.id""",(i,u["company_id"],(c.execute("SELECT kind FROM equipment WHERE id=%s",(row["equipment_id"],)).fetchone() or {}).get("kind",""))).fetchall()
         materials=c.execute("SELECT * FROM order_materials WHERE order_id=%s",(i,)).fetchall()
-        quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"]!="technician" and (u["role"]!="finance" or access(u,"finance")) else None
-        if u["role"]=="technician" or (u["role"]=="finance" and not access(u,"finance")):
+        quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","supervisor","finance") and (u["role"]!="finance" or access(u,"finance")) else None
+        if u["role"] in ("technician","operator") or (u["role"]=="finance" and not access(u,"finance")):
             for r in materials:r.pop("unit_price",None)
         return {"attachments":attachment_list(c,i),"templates":templates,"materials":materials,"quote":quote,"evidence":c.execute("SELECT id,kind,caption,created_at FROM evidence WHERE order_id=%s ORDER BY id",(i,)).fetchall(),"warranties":c.execute("SELECT * FROM warranties WHERE order_id=%s",(i,)).fetchall(),"started_at":row["started_at"],"finished_at":row["finished_at"],"visit_note":row["visit_note"]}
 @router.post("/orders/{i}/evidence")

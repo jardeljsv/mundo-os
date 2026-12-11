@@ -29,11 +29,15 @@ def migrate(c):
  action text NOT NULL, detail text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now());
  ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signature text;
  ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signed_at timestamptz;
+ CREATE TABLE IF NOT EXISTS service_queues(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,UNIQUE(company_id,name));
+ CREATE TABLE IF NOT EXISTS queue_technicians(queue_id bigint NOT NULL REFERENCES service_queues(id),user_id bigint NOT NULL REFERENCES users(id),PRIMARY KEY(queue_id,user_id));
+ ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS queue_id bigint REFERENCES service_queues(id);
  CREATE INDEX IF NOT EXISTS wo_company_status ON work_orders(company_id,status);
  CREATE INDEX IF NOT EXISTS event_company_order ON order_events(company_id,order_id);""")
 class Input(BaseModel):
     model_config=ConfigDict(extra="forbid",str_strip_whitespace=True)
 class Order(Input):
+    queue_id:int|None=None
     customer_id:int=Field(gt=0)
     site_id:int=Field(gt=0)
     equipment_id:int|None=None
@@ -82,11 +86,11 @@ def scope(u):
     return "",()
 def listing(c,u):
     where,params=scope(u)
-    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.request_source,w.requester_name,w.requested_equipment_type,
-    cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,
+    rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.queue_id,w.request_source,w.requester_name,w.requested_equipment_type,
+    cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,sq.name AS queue,
     b.amount,b.discount,b.due_date,b.paid_at FROM work_orders w JOIN customers cu ON cu.id=w.customer_id
     JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
-    LEFT JOIN billing b ON b.order_id=w.id WHERE w.company_id=%s"""+where+" ORDER BY w.id DESC",(u["company_id"],*params)).fetchall()
+    LEFT JOIN service_queues sq ON sq.id=w.queue_id AND sq.company_id=w.company_id LEFT JOIN billing b ON b.order_id=w.id WHERE w.company_id=%s"""+where+" ORDER BY w.id DESC",(u["company_id"],*params)).fetchall()
     if not (u["role"] in ("admin","finance") and access(u,"finance")):
         for r in rows:
             for k in ("amount","discount","due_date","paid_at"):r.pop(k,None)
@@ -102,13 +106,84 @@ def technicians(u=Depends(current)):
     with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND COALESCE(roles,ARRAY[role]) && %s::text[] AND active ORDER BY name",(u["company_id"],technician_profiles(c,u["company_id"]))).fetchall()
 @router.post("/orders",status_code=201)
 def create(d:Order,u=Depends(current)):
-    require(u,"admin","supervisor")
+    require(u,"admin","supervisor","operator")
     with db() as c:
         if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(u["company_id"],d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
         if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(u["company_id"],d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
+        validate_queue(c,u,d.queue_id)
         v=d.model_dump();cols=",".join(v);p=",".join(["%s"]*(len(v)+1))
         row=c.execute(f"INSERT INTO work_orders(company_id,{cols}) VALUES({p}) RETURNING id",(u["company_id"],*v.values())).fetchone()
         event(c,u,row["id"],"created");return row
+
+class QueueInput(Input):
+    name:str=Field(min_length=2,max_length=120)
+    technician_ids:list[int]=Field(default_factory=list,max_length=200)
+
+def validate_queue(c,u,q):
+    if q is not None and not c.execute("SELECT id FROM service_queues WHERE company_id=%s AND id=%s",(u["company_id"],q)).fetchone():raise HTTPException(422,"Fila inválida")
+
+@router.get("/queues")
+def queues(u=Depends(current)):
+    if not (access(u,"orders") or access(u,"queues")):raise HTTPException(403,"Acesso restrito")
+    with db() as c:
+        rows=c.execute("SELECT id,name FROM service_queues WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+        if u["role"] in ("admin","supervisor"):
+            for r in rows:r["technician_ids"]=[x["user_id"] for x in c.execute("SELECT user_id FROM queue_technicians WHERE queue_id=%s",(r["id"],)).fetchall()]
+        return rows
+
+def save_queue(c,u,d,i=None):
+    require(u,"admin","supervisor")
+    if not access(u,"queues"):raise HTTPException(403,"Acesso restrito")
+    if i is not None:validate_queue(c,u,i)
+    ids=list(set(d.technician_ids))
+    if ids:
+        found=c.execute("SELECT id FROM users WHERE company_id=%s AND id=ANY(%s::bigint[]) AND active AND COALESCE(roles,ARRAY[role]) && %s::text[]",(u["company_id"],ids,technician_profiles(c,u["company_id"]))).fetchall()
+        if len(found)!=len(ids):raise HTTPException(422,"Técnico inválido")
+    if c.execute("SELECT 1 FROM service_queues WHERE company_id=%s AND lower(name)=lower(%s) AND id<>%s",(u["company_id"],d.name,i or 0)).fetchone():raise HTTPException(409,"Fila já cadastrada")
+    if i is None:i=c.execute("INSERT INTO service_queues(company_id,name) VALUES(%s,%s) RETURNING id",(u["company_id"],d.name)).fetchone()["id"]
+    else:c.execute("UPDATE service_queues SET name=%s WHERE id=%s",(d.name,i))
+    c.execute("DELETE FROM queue_technicians WHERE queue_id=%s",(i,))
+    for uid in ids:c.execute("INSERT INTO queue_technicians(queue_id,user_id) VALUES(%s,%s)",(i,uid))
+    return {"id":i}
+
+@router.post("/queues",status_code=201)
+def create_queue(d:QueueInput,u=Depends(current)):
+    with db() as c:return save_queue(c,u,d)
+
+@router.put("/queues/{i}")
+def edit_queue(i:int,d:QueueInput,u=Depends(current)):
+    with db() as c:return save_queue(c,u,d,i)
+
+@router.put("/orders/{i}")
+def edit_order(i:int,d:Order,u=Depends(current)):
+    require(u,"admin","supervisor")
+    with db() as c:
+        row=get(c,u,i,True);state(row,"open","assigned")
+        validate_queue(c,u,d.queue_id)
+        if row.get("technician_id") and d.queue_id and not c.execute("SELECT 1 FROM queue_technicians WHERE queue_id=%s AND user_id=%s",(d.queue_id,row["technician_id"])).fetchone():raise HTTPException(422,"Técnico atual não pertence à nova fila")
+        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(u["company_id"],d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
+        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(u["company_id"],d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
+        v=d.model_dump()
+        c.execute("UPDATE work_orders SET "+",".join(k+"=%s" for k in v)+" WHERE id=%s",(*v.values(),i))
+        event(c,u,i,"edited")
+    return {"ok":True}
+
+@router.get("/search")
+def global_search(q:str="",u=Depends(current)):
+    q=q.strip().casefold()[:160]
+    if not q or (len(q)<2 and not q.isdigit()):return []
+    out=[]
+    with db() as c:
+        if access(u,"orders") or access(u,"finance"):
+            for r in listing(c,u):
+                if q in ("OS #"+str(r["id"])+" "+" ".join(str(r.get(k) or "") for k in ("id","title","customer","equipment","site","technician","queue"))).casefold():out.append({"page":"orders" if access(u,"orders") else "finance","id":r["id"],"title":f"OS #{r['id']} · {r['title']}","subtitle":r["customer"]})
+        for table in ("customers","sites","equipment","catalog","inventory"):
+            if not access(u,table) and not (table=="inventory" and access(u,"orders") and u["role"]=="technician"):continue
+            cols="id,name,sku" if table=="inventory" else "id,name"
+            for r in c.execute(f"SELECT {cols} FROM {table} WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall():
+                if q in " ".join(str(v or "") for v in r.values()).casefold():out.append({"page":table,"id":r["id"],"read_only":not access(u,table),"title":r["name"],"subtitle":{"customers":"Cliente","sites":"Local","equipment":"Equipamento","catalog":"Cadastro auxiliar","inventory":"Material / serviço"}[table]})
+    return out[:50]
+
 @router.get("/orders/{i}")
 def detail(i:int,u=Depends(current)):
     with db() as c:
@@ -126,6 +201,7 @@ def assign(i:int,d:Assign,u=Depends(current)):
     with db() as c:
         row=get(c,u,i,True);state(row,"open","assigned")
         if not c.execute("SELECT id FROM users WHERE company_id=%s AND id=%s AND COALESCE(roles,ARRAY[role]) && %s::text[] AND active",(u["company_id"],d.technician_id,technician_profiles(c,u["company_id"]))).fetchone():raise HTTPException(422,"Técnico inválido")
+        if row.get("queue_id") and not c.execute("SELECT 1 FROM queue_technicians WHERE queue_id=%s AND user_id=%s",(row["queue_id"],d.technician_id)).fetchone():raise HTTPException(422,"Técnico não vinculado à fila desta OS")
         c.execute("UPDATE work_orders SET technician_id=%s,scheduled_at=COALESCE(%s,scheduled_at),status='assigned' WHERE id=%s",(d.technician_id,d.scheduled_at,i));event(c,u,i,"assigned",str(d.technician_id))
     return {"ok":True}
 @router.post("/orders/{i}/start")
@@ -309,5 +385,10 @@ def order_pdf(i:int,u=Depends(current)):
         JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id
         LEFT JOIN users t ON t.id=w.technician_id LEFT JOIN users ap ON ap.id=w.approved_by
         WHERE w.id=%s AND w.company_id=%s""",(i,u["company_id"])).fetchone()
+        info["materials"]=c.execute("SELECT name,quantity,unit_price FROM order_materials WHERE order_id=%s ORDER BY id",(i,)).fetchall()
+        info["show_values"]=u["role"]=="customer" or (u["role"] in ("admin","finance") and access(u,"finance"))
+        info["quote"]=c.execute("SELECT labor,materials,discount,status FROM quotes WHERE order_id=%s",(i,)).fetchone() if info["show_values"] else None
+        info["billing"]=c.execute("SELECT amount,discount FROM billing WHERE order_id=%s",(i,)).fetchone() if info["show_values"] else None
+        if u["role"]=="customer" and not (info["billing"] or (info["quote"] and info["quote"]["status"]=="approved")):info["show_values"]=False
     content=render_order(i,row,info)
     return StreamingResponse(iter([content]),media_type="application/pdf",headers={"Content-Disposition":f"attachment; filename=OS-{i}.pdf","Cache-Control":"no-store"})

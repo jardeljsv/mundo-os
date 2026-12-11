@@ -58,7 +58,7 @@ def render_order(i,row,info):
         return table
     def paragraph_block(label,value):
         return [section(label),p(value or "Não registrado")]
-    logo=image(info.get("logo"),136,58)
+    logo=image(info.get("logo"),136,80)
     identity=[p(info.get("company"),"name")]
     legal=info.get("legal_name")
     if legal and legal!=info.get("company"):identity.append(p(legal,"small"))
@@ -84,6 +84,25 @@ def render_order(i,row,info):
     story.extend(paragraph_block("02  |  SERVIÇO SOLICITADO",row.get("title")))
     story.extend(paragraph_block("03  |  DESCRIÇÃO DA SOLICITAÇÃO",row.get("description")))
     story.extend(paragraph_block("04  |  SOLUÇÃO TÉCNICA",row.get("solution")))
+    if row.get("visit_note"):story.extend(paragraph_block("OBSERVAÇÕES DA VISITA",row["visit_note"]))
+    material_rows=info.get("materials") or []
+    money=lambda v:"R$ "+format(v or 0,",.2f").replace(",","_").replace(".",",").replace("_",".")
+    if material_rows:
+        show=info.get("show_values")
+        heads=["Material / produto","Qtd."]+(["Unitário","Subtotal"] if show else [])
+        cells=[[p(k,"label") for k in heads]]
+        for r in material_rows:
+            cells.append([p(r["name"]),p(r["quantity"])]+([p(money(r["unit_price"])),p(money(r["quantity"]*r["unit_price"]))] if show else []))
+        tab=Table(cells,colWidths=[width*.55,width*.15,width*.15,width*.15] if show else [width*.78,width*.22],repeatRows=1)
+        tab.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),LIGHT),("GRID",(0,0),(-1,-1),.4,LINE),("VALIGN",(0,0),(-1,-1),"TOP")]))
+        story.extend([section("05  |  MATERIAIS UTILIZADOS"),tab])
+    q=info.get("quote");b=info.get("billing")
+    if info.get("show_values") and (b or (q and q["status"]=="approved")):
+        gross=b["amount"] if b else q["labor"]+q["materials"]
+        discount=b["discount"] if b else q["discount"]
+        values=[("Valor bruto",money(gross)),("Desconto",money(discount)),("Total líquido",money(gross-discount))]
+        if q and q["status"]=="approved":values=[("Mão de obra / serviços",money(q["labor"])),("Materiais",money(q["materials"]))]+values
+        story.extend([section("RESUMO FINANCEIRO"),fields(values)])
     # Signatures are placed on the same row when possible, never separated from their labels.
     sign_cells=[]
     for label,name,signature,at in [("Técnico responsável",info.get("technician"),row.get("technician_signature"),row.get("technician_signed_at")),("Cliente responsável",row.get("signer"),row.get("signature"),row.get("signed_at"))]:
@@ -91,7 +110,7 @@ def render_order(i,row,info):
         sign_cells.append([p(label,"sign"),Spacer(1,4),im if im else p("Assinatura não registrada","center"),Spacer(1,4),p(name,"sign"),p(datefmt(at),"center")])
     signs=Table([sign_cells],colWidths=[width/2,width/2])
     signs.setStyle(TableStyle([("BOX",(0,0),(-1,-1),.6,LINE),("INNERGRID",(0,0),(-1,-1),.6,LINE),("VALIGN",(0,0),(-1,-1),"TOP"),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)]))
-    story.append(KeepTogether([section("05  |  ASSINATURAS E VALIDAÇÃO"),signs,Spacer(1,5),fields([("Supervisor",info.get("supervisor")),("Data de aprovação",datefmt(row.get("approved_at")))]),Spacer(1,5),p("Assinaturas manuscritas eletrônicas; não constituem certificação digital.","small")]))
+    story.append(KeepTogether([section("06  |  ASSINATURAS E VALIDAÇÃO"),signs,Spacer(1,5),fields([("Supervisor",info.get("supervisor")),("Data de aprovação",datefmt(row.get("approved_at")))]),Spacer(1,5),p("Assinaturas manuscritas eletrônicas; não constituem certificação digital.","small")]))
     def footer(canvas,doc):
         canvas.setStrokeColor(LINE);canvas.line(36,34,A4[0]-36,34)
         canvas.setFont("Helvetica",8);canvas.setFillColor(MUTED);canvas.drawString(36,22,f"Mundo OS | Ordem de serviço #{i:06d}")

@@ -119,7 +119,23 @@ def main():
     check("Técnico disponível",any(x["id"]==tid for x in req("/technicians",supervisor)))
     order={"customer_id":customer,"site_id":site,"equipment_id":equipment,"title":"Manutenção HML","description":"Teste automatizado","kind":"corretiva","priority":"alta","scheduled_at":(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()}
     req("/orders",b,order,expected=422)
-    oid=req("/orders",supervisor,order,expected=201)["id"];path=f"/orders/{oid}"
+    operator_email=f"operator-{RUN}@example.invalid"
+    req("/users",a,{"name":"Operador HML","email":operator_email,"password":PASSWORD,"role":"operator"},expected=201)
+    operator=req("/login",body={"email":operator_email,"password":PASSWORD})["token"]
+    check("Operador sem financeiro",req("/me",operator)["role"]=="operator" and "finance" not in req("/me",operator)["modules"])
+    req("/reports",operator,expected=403)
+    queue=req("/queues",supervisor,{"name":"Fila HML","technician_ids":[tid]},expected=201)["id"]
+    check("Fila isolada",not req("/queues",b))
+    req(f"/queues/{queue}",b,{"name":"Invasão","technician_ids":[]},method="PUT",expected=422)
+    order["queue_id"]=queue
+    oid=req("/orders",operator,order,expected=201)["id"];path=f"/orders/{oid}"
+    req(path+"/assign",operator,{"technician_id":tid},expected=403)
+    req(path,operator,{**order,"title":"Manutenção editada HML"},method="PUT",expected=403)
+    req(path,supervisor,{**order,"title":"Manutenção editada HML"},method="PUT")
+    check("Pesquisa global autorizada",any(x["id"]==oid and x["page"]=="orders" for x in req("/search?q=Manuten",operator)))
+    check("Pesquisa não cruza empresas",not req("/search?q=Manuten",b))
+    check("Agenda operador",any(x["id"]==oid for x in req("/dashboard/overview",operator)["calendar"]))
+    req(path+"/assign",supervisor,{"technician_id":roles["technician3"][0]},expected=422)
     req(path,b,expected=404);req(path,other,expected=404)
     req(path+"/assign",supervisor,{"technician_id":tid})
     req(path+"/start",tech,{})
@@ -132,6 +148,8 @@ def main():
     req(path+"/materials",tech,{"product_id":pid,"quantity":"99"},expected=422)
     req(path+"/materials",tech,{"product_id":pid,"quantity":"2"})
     ops=req(path+"/operations",tech);check("Checklist e duas fotos",ops["templates"][0]["answer"]=="ok" and len(ops["evidence"])==2)
+    check("Valores ocultos do técnico",ops["quote"] is None and all("unit_price" not in x for x in ops["materials"]))
+    req(path,supervisor,order,method="PUT",expected=409)
     eid=ops["evidence"][0]["id"]
     check("Evidência JPEG",req(path+f"/evidence/{eid}",tech,binary=True).startswith(b"\xff\xd8"))
     req(path+f"/evidence/{eid}",b,expected=404)
@@ -151,6 +169,7 @@ def main():
     req(path+"/warranty",supervisor,{"description":"Garantia fictícia","expires":str(date.today()+timedelta(days=90))})
     bill={"amount":"150.00","discount":"10.00","due_date":str(date.today()+timedelta(days=7)),"notes":"Cobrança fictícia"}
     req(path+"/bill",finance,{**bill,"amount":"151.00"},expected=422)
+    check("Previsão financeira pelo orçamento aprovado",Decimal(req("/dashboard/overview",finance)["finance"]["forecast"])==140)
     req(path+"/bill",finance,bill)
     req(path+"/pay",finance,{"method":"pix"})
     check("OS recebida",req(path,finance)["status"]=="paid")
