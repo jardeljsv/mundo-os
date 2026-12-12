@@ -1,0 +1,11 @@
+/* Order list: status labels retain their text; colors are supplementary. */
+.os-list-row-open{--os-bg:#e5edf5;--os-fg:#294e70;--os-accent:#6688a9}
+.os-list-row-assigned{--os-bg:#dbeafe;--os-fg:#174493;--os-accent:#3979d4}
+.os-list-row-in_progress{--os-bg:#fef3c7;--os-fg:#854500;--os-accent:#d59625}
+.os-list-row-review{--os-bg:#ede9fe;--os-fg:#5b389f;--os-accent:#8964c7}
+.os-list-row-finance{--os-bg:#ffedd5;--os-fg:#963e12;--os-accent:#e38135}
+.os-list-row-billed{--os-bg:#fce7f3;--os-fg:#9d245e;--os-accent:#cc5590}
+.os-list-row-paid{--os-bg:#dcfce7;--os-fg:#166534;--os-accent:#36a36b}
+.os-list .status-pill.os-list-status{background:var(--os-bg,#e5edf5);color:var(--os-fg,#294e70);border:1px solid color-mix(in srgb,var(--os-accent,#6688a9) 25%,transparent);font-weight:700;white-space:normal}
+.os-list .desktop-order-table tr.os-list-row>td:first-child{box-shadow:inset 3px 0 0 var(--os-accent,#6688a9);padding-left:14px}
+.os-list .mobile-order-card.os-list-row{border-left:4px solid var(--os-accent,#6688a9)}
