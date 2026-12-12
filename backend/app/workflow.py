@@ -281,9 +281,10 @@ def pay(i:int,d:Pay,u=Depends(current)):
     require(u,"admin","finance")
     with db() as c:
         row=get(c,u,i,True);state(row,"billed")
-        c.execute("UPDATE billing SET paid_at=now(),payment_method=%s WHERE order_id=%s",(d.method,i))
+        payment=c.execute("UPDATE billing SET paid_at=now(),payment_method=%s WHERE order_id=%s AND paid_at IS NULL RETURNING order_id",(d.method,i)).fetchone()
+        if not payment:raise HTTPException(409,"Cobrança inexistente ou recebimento já registrado.")
         transition(c,i,"paid");event(c,u,i,"paid",d.method)
-    return {"ok":True}
+    return {"ok":True,"status":"paid","id":i}
 @router.post("/orders/{i}/message")
 def message(i:int,d:Message,u=Depends(current)):
     require(u,"admin","supervisor","finance")

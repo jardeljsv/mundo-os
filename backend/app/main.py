@@ -89,6 +89,15 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
 
 app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+@app.middleware("http")
+async def prevent_api_cache(request:Request,call_next):
+    response=await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"]="no-store, private"
+        response.headers["Pragma"]="no-cache"
+    return response
+
+
 class Login(BaseModel):
     email: str = Field(min_length=3,max_length=254)
     password: str = Field(min_length=1,max_length=128)
