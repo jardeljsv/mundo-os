@@ -495,3 +495,6 @@ app.include_router(operations_router)
 
 from app.integrations import router as integrations_router
 app.include_router(integrations_router)
+
+from app.excel_import import router as excel_import_router
+app.include_router(excel_import_router)

@@ -255,6 +255,26 @@ def main():
     req(ip+"/revoke",a,{})
     req("/integration/v1/orders",it2,expected=401)
     req("/integrations",a,{"enabled":False},method="PUT")
+    from openpyxl import load_workbook
+    def batch_file(resource,entries):
+        wb=load_workbook(io.BytesIO(req(f"/records/{resource}/import/template",a,binary=True)))
+        ws=wb["Importação"]
+        for row in entries:ws.append(row)
+        output=io.BytesIO();wb.save(output);wb.close()
+        return base64.b64encode(output.getvalue()).decode()
+    req("/records/customers/import/template",tech,expected=403)
+    customer_import=batch_file("customers",[["Cliente Excel "+RUN,"PJ","00000000000001"]])
+    before=len(req("/records/customers",a))
+    result=req("/records/customers/import",a,{"content":customer_import,"confirm":False})
+    check("Prévia Excel sem gravação",result["valid"]==1 and not result["imported"] and len(req("/records/customers",a))==before)
+    check("Importação Excel de cliente",req("/records/customers/import",a,{"content":customer_import,"confirm":True})["imported"]==1)
+    duplicate=req("/records/customers/import",a,{"content":customer_import,"confirm":True})
+    check("Duplicidade Excel bloqueada",duplicate["imported"]==0 and len(duplicate["errors"])==1)
+    invalid=batch_file("customers",[["Cliente válido "+RUN,"PF"],["","PJ"]])
+    check("Lote inválido não grava parcialmente",req("/records/customers/import",a,{"content":invalid,"confirm":True})["imported"]==0 and len(req("/records/customers",a))==before+1)
+    equipment_import=batch_file("equipment",[[site,"Equipamento Excel "+RUN,"Câmera HML","","","EXCEL-"+RUN]])
+    check("Vínculo externo rejeitado",req("/records/equipment/import",b,{"content":equipment_import,"confirm":True})["imported"]==0)
+    check("Importação Excel equipamento",req("/records/equipment/import",a,{"content":equipment_import,"confirm":True})["imported"]==1)
     req("/logout",tech,{})
     req("/me",tech,expected=401)
     # Revoke all other test sessions without exposing credentials.
