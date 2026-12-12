@@ -11,6 +11,13 @@ BASE="http://127.0.0.1:8000/api"
 RUN=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(3)
 PASSWORD=secrets.token_urlsafe(24)
 results=[]
+timings=[]
+findings=[]
+def finding(name,count,recommendation):
+    if count:
+        findings.append((name,count,recommendation));print(f"ATENÇÃO | {name}: {count} | {recommendation}",flush=True)
+    else:print("OK | "+name+": 0",flush=True)
+
 created_tenants=[]
 phase="Inicialização"
 def check(name,condition):
@@ -23,11 +30,15 @@ def req(path,token=None,body=None,method=None,expected=200,binary=False):
     if token:headers["Authorization"]="Bearer "+token
     if body is not None:headers["Content-Type"]="application/json"
     request=Request(BASE+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
+    started=time.monotonic()
     try:
-        with urlopen(request,timeout=20) as r:status=r.status;raw=r.read()
-    except HTTPError as e:status=e.code;raw=e.read()
+        with urlopen(request,timeout=20) as r:status=r.status;raw=r.read();cache=r.headers.get("Cache-Control","")
+    except HTTPError as e:status=e.code;raw=e.read();cache=e.headers.get("Cache-Control","")
+    elapsed=time.monotonic()-started
+    timings.append((phase,elapsed))
     if status!=expected:raise AssertionError(f"{phase}: HTTP {status}, esperado {expected}; "+raw[:400].decode(errors="replace"))
     results.append(phase+" HTTP "+str(status));print("PASS | "+results[-1],flush=True)
+    if token and status==200 and not binary and "no-store" not in cache:raise AssertionError(f"{phase}: resposta autenticada sem Cache-Control no-store")
     if binary:return raw
     return json.loads(raw) if raw else None
 def create_tenant(suffix):
@@ -138,6 +149,13 @@ def main():
     req(path+"/assign",supervisor,{"technician_id":roles["technician3"][0]},expected=422)
     req(path,b,expected=404);req(path,other,expected=404)
     req(path+"/assign",supervisor,{"technician_id":tid})
+    for who in (a,supervisor,operator,tech):
+        overview=req("/dashboard/overview",who)
+        check("Indicador corretiva segue escopo",overview["active_by_kind"]["corretiva"]==1)
+    check("Outro técnico não recebe OS nos cards",req("/dashboard/overview",other)["active_by_kind"]["corretiva"]==0)
+    req("/orders/finance-list",tech,expected=403)
+    req("/orders/finance-list",operator,expected=403)
+    req("/orders/finance-list",supervisor,expected=403)
     req(path+"/start",tech,{})
     req(path+"/visit",tech,{"reason":"Visita improdutiva simulada"})
     req(path+"/assign",supervisor,{"technician_id":tid,"scheduled_at":order["scheduled_at"]})
@@ -155,7 +173,13 @@ def main():
     req(path+f"/evidence/{eid}",b,expected=404)
     check("Estoque baixado",Decimal(next(r["quantity"] for r in req("/operations/catalogs",a)["inventory"] if r["id"]==pid))==8)
     req(path+"/quote",supervisor,{"labor":"100.00","discount":"10.00"})
+    qrow=next(r for r in req("/orders/finance-list",finance) if r["id"]==oid)
+    check("Orçamento pendente aparece sem previsão",qrow["quote_status"]=="pending" and qrow["forecast_amount"] is None)
+    check("Financeiro não acessa execução técnica antes da aprovação",not any(r["id"]==oid for r in req("/orders",finance)))
+    check("Orçamento não cruza empresas",not req("/orders/finance-list",b))
     req(path+"/quote/decision",supervisor,{"approve":True,"customer_name":"Cliente fictício"})
+    check("Previsão inclui orçamento aprovado antes da cobrança",Decimal(next(r["forecast_amount"] for r in req("/orders/finance-list",finance) if r["id"]==oid))==140)
+    check("Card orçamento conta OS não recebida",req("/dashboard/overview",finance)["finance"]["quote_count"]==1)
     sig=image_data(True);solution={"solution":"Substituído conector, imagem normal","signer":"Cliente fictício","signature":sig,"technician_signature":sig}
     req(path+"/solution",tech,{**solution,"technician_signature":""},expected=422)
     req(path+"/solution",tech,solution)
@@ -170,8 +194,15 @@ def main():
     bill={"amount":"150.00","discount":"10.00","due_date":str(date.today()+timedelta(days=7)),"notes":"Cobrança fictícia"}
     req(path+"/bill",finance,{**bill,"amount":"151.00"},expected=422)
     check("Previsão financeira pelo orçamento aprovado",Decimal(req("/dashboard/overview",finance)["finance"]["forecast"])==140)
+    req(path+"/pay",finance,{"method":"pix"},expected=409)
     req(path+"/bill",finance,bill)
-    req(path+"/pay",finance,{"method":"pix"})
+    check("Cobrança não duplica previsão",Decimal(req("/dashboard/overview",finance)["finance"]["forecast"])==140)
+    check("Recebimento confirma estado",req(path+"/pay",finance,{"method":"pix"})["status"]=="paid")
+    check("Administrador visualiza o mesmo estado",req(path,a)["status"]=="paid" and next(r for r in req("/orders",a) if r["id"]==oid)["status"]=="paid")
+    check("Recebimento deixa de compor previsão e card de orçamento",Decimal(req("/dashboard/overview",finance)["finance"]["forecast"])==0 and req("/dashboard/overview",finance)["finance"]["quote_count"]==0)
+    with db() as conn:
+        paid=conn.execute("SELECT w.status,b.paid_at,b.payment_method FROM work_orders w JOIN billing b ON b.order_id=w.id WHERE w.id=%s AND w.company_id=%s",(oid,cid)).fetchone()
+    check("Pagamento realmente persistido",paid["status"]=="paid" and paid["paid_at"] and paid["payment_method"]=="pix")
     check("OS recebida",req(path,finance)["status"]=="paid")
     req(path+"/pay",finance,{"method":"pix"},expected=409)
     check("Histórico do equipamento",any(r["id"]==oid for r in req(f"/operations/equipment/{equipment}/history",a)))
@@ -180,6 +211,24 @@ def main():
     check("CSV exportado",b"Manuten" in req("/reports/csv",a,binary=True))
     check("Auditoria",any(r["order_id"]==oid and r["action"]=="paid" for r in req("/audit",a)))
     req("/audit",tech,expected=403)
+    # Independent path without a quote; verify all four types and actual financial persistence.
+    manual=req("/orders",operator,{**order,"title":"Instalação sem orçamento HML","kind":"instalacao"},expected=201)["id"]
+    mp=f"/orders/{manual}"
+    req(mp+"/assign",supervisor,{"technician_id":tid})
+    req(mp+"/start",tech,{})
+    req(mp+"/solution",tech,solution)
+    req(mp+"/decision",supervisor,{"approve":True})
+    req(mp+"/pay",finance,{"method":"pix"},expected=409)
+    req(mp+"/bill",finance,{"amount":"80","discount":"5","due_date":str(date.today()+timedelta(days=7))})
+    req(mp+"/pay",finance,{"method":"pix"})
+    check("Recebimento sem orçamento aprovado é válido quando não existe orçamento",req(mp,a)["status"]=="paid")
+    for k in ("preventiva","vistoria"):
+        new=req("/orders",operator,{**order,"title":"Tipo "+k+" HML","kind":k},expected=201)["id"]
+        req(f"/orders/{new}/assign",supervisor,{"technician_id":tid})
+    for who in (a,supervisor,operator,tech):
+        dash=req("/dashboard/overview",who)
+        check("Cards preventiva e vistoria",dash["active_by_kind"]["preventiva"]==1 and dash["active_by_kind"]["vistoria"]==1)
+    check("Cards técnico isolam outros técnicos",all(v==0 for v in req("/dashboard/overview",other)["active_by_kind"].values()))
     # No SMTP/WhatsApp network requests. Save fictional settings then clear SMTP.
     req("/communications",a,{"smtp_host":"smtp.hostinger.com","smtp_port":587,"smtp_security":"starttls","smtp_user":"hml@example.invalid","smtp_from":"hml@example.invalid","smtp_password":"credencial-ficticia","whatsapp_number":"5561000000000","whatsapp_mode":"manual"},method="PUT")
     cfg=req("/communications",a);check("Credencial não exposta",cfg["smtp_password_set"] and "smtp_secret" not in cfg and "smtp_password" not in cfg)
@@ -289,6 +338,39 @@ def main():
     check("Contrato de outra empresa rejeitado",req("/records/contracts/import",b,{"content":contract_import,"confirm":True})["imported"]==0)
     check("Importação Excel de contrato",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==1)
     check("Contrato duplicado rejeitado",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==0)
+    # Guided import: CSV mapping, references, rollback, duplicate handling and generated credentials.
+    def guide(resource,values,**flags):
+        return req(f"/records/{resource}/import/guided",a,{"rows":[{"line":i+2,"values":v} for i,v in enumerate(values)],**flags})
+    csv_content=base64.b64encode(("Razão social;Tipo pessoa;CPF\nCliente Guiado "+RUN+";Pessoa Física;00123456789").encode()).decode()
+    inspected=req("/records/customers/import/inspect",a,{"content":csv_content,"format":"csv"})
+    check("CSV mapeia colunas e preserva zeros",inspected["suggestions"]==["name","kind","document"] and inspected["rows"][0]["cells"][2]=="00123456789")
+    req("/records/customers/import/inspect",tech,{"content":csv_content,"format":"csv"},expected=403)
+    req("/records/customers/import/inspect",a,{"content":"invalid","format":"csv"},expected=422)
+    guided_customer={"name":"Cliente Guiado "+RUN,"kind":"Pessoa Física","document":"00123456789"}
+    before=len(req("/records/customers",a))
+    preview=guide("customers",[guided_customer],confirm=False)
+    check("Guiado prévia não grava",preview["valid"]==1 and len(req("/records/customers",a))==before)
+    check("Guiado grava cliente",guide("customers",[guided_customer],confirm=True)["imported"]==1)
+    check("Guiado ignora duplicidade",guide("customers",[guided_customer],confirm=True,skip_duplicates=True)["skipped"]==1)
+    check("Guiado atualiza seletivamente",guide("customers",[{**guided_customer,"phone":"6100000000"}],confirm=True,update_lines=[2])["updated"]==1)
+    check("Guiado rejeita lote incompleto",guide("customers",[{"name":"Não gravar "+RUN,"kind":"PF"},{"kind":"PJ"}],confirm=True)["imported"]==0 and len(req("/records/customers",a))==before+1)
+    check("Histórico guiado isolado",len(req("/records/customers/import/history",a))>=3 and not req("/records/customers/import/history",b))
+    guided_eq={"customer_ref":c["name"],"site_id":"Portaria","name":"Ativo Guiado "+RUN,"kind":"Câmera HML","serial":"GUIDED-"+RUN}
+    check("Equipamento resolve cliente e local por nome",guide("equipment",[guided_eq],confirm=True)["imported"]==1)
+    refs=req("/records/equipment/import/references",b)
+    check("Referências não cruzam empresas",all(not refs[k] for k in ("customers","sites","equipment")))
+    guided_contract={"name":"Contrato Guiado "+RUN,"customer_id":c["name"],"site_id":"Portaria","equipment_id":"Câmera 01","starts":str(date.today()),"ends":str(date.today()+timedelta(days=100)),"monthly":"99,50","interval_days":"30","next_date":str(date.today()+timedelta(days=30))}
+    check("Contrato guiado resolve vínculos",guide("contracts",[guided_contract],confirm=True)["imported"]==1)
+    guided_email=f"guiado-{RUN}@example.invalid"
+    user_input={"name":"Usuário Guiado","email":guided_email,"role":"Técnico"}
+    check("Prévia não revela credenciais",not guide("users",[user_input],confirm=False)["credentials"])
+    private=guide("users",[user_input],confirm=True)
+    check("Senha criada apenas na confirmação",private["imported"]==1 and len(private["credentials"])==1)
+    generated_token=req("/login",body={"email":guided_email,"password":private["credentials"][0]["password"]})["token"]
+    check("Credenciais geradas funcionam",req("/me",generated_token)["role"]=="technician")
+    check("Histórico não expõe credenciais",all("password" not in r and "credentials" not in r for r in req("/records/users/import/history",a)))
+    req("/records/users/import/history",supervisor,expected=403)
+    req("/logout",generated_token,{})
     req("/logout",tech,{})
     req("/me",tech,expected=401)
     # Revoke all other test sessions without exposing credentials.
@@ -296,12 +378,55 @@ def main():
         conn.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE company_id IN (%s,%s))",(cid,cid2))
         conn.execute("UPDATE contracts SET active=false WHERE company_id=%s",(cid,))
     print(f"SUCESSO: {len(results)} verificações; empresas fictícias {cid}, {cid2}; OS {oid}.",flush=True)
+def audit_only():
+    print("AUDITORIA SOMENTE LEITURA | contagens agregadas, sem dados pessoais",flush=True)
+    checks=[
+      ("OS recebidas sem pagamento registrado","SELECT count(*) n FROM work_orders w LEFT JOIN billing b ON b.order_id=w.id WHERE w.status='paid' AND b.paid_at IS NULL","Investigar histórico e cobrança; não alterar status sem conciliação."),
+      ("Cobranças pagas com OS não recebida","SELECT count(*) n FROM billing b JOIN work_orders w ON w.id=b.order_id WHERE b.paid_at IS NOT NULL AND w.status<>'paid'","Conciliar pagamento e estado transacional."),
+      ("OS a receber sem cobrança","SELECT count(*) n FROM work_orders w LEFT JOIN billing b ON b.order_id=w.id WHERE w.status='billed' AND b.order_id IS NULL","Conferir transição e integridade da cobrança."),
+      ("Desconto de cobrança acima do bruto","SELECT count(*) n FROM billing WHERE discount>amount OR discount<0 OR amount<0","Revisar validações financeiras e registros legados."),
+      ("OS com vínculo cliente/local inconsistente","SELECT count(*) n FROM work_orders w LEFT JOIN sites s ON s.id=w.site_id LEFT JOIN customers c ON c.id=w.customer_id WHERE s.id IS NULL OR c.id IS NULL OR s.customer_id<>w.customer_id OR s.company_id<>w.company_id OR c.company_id<>w.company_id","Investigar isolamento e integridade referencial."),
+      ("OS com equipamento incompatível","SELECT count(*) n FROM work_orders w JOIN equipment e ON e.id=w.equipment_id WHERE e.company_id<>w.company_id OR e.site_id<>w.site_id","Validar vínculo equipamento/local."),
+      ("OS atribuídas a técnico de outra empresa","SELECT count(*) n FROM work_orders w JOIN users u ON u.id=w.technician_id WHERE u.company_id<>w.company_id","Revisar isolamento de distribuição."),
+      ("OS em execução sem técnico","SELECT count(*) n FROM work_orders WHERE status IN ('assigned','in_progress') AND technician_id IS NULL","Revisar atribuição e migrações."),
+      ("OS aprovadas sem assinaturas registradas","SELECT count(*) n FROM work_orders WHERE status IN ('finance','billed','paid') AND (signature IS NULL OR signature='' OR technician_signature IS NULL OR technician_signature='')","Verificar registros legados e evidências de aceite."),
+      ("Contratos com próxima preventiva fora da vigência","SELECT count(*) n FROM contracts WHERE active AND (next_date<starts OR next_date>ends)","Revisar calendário de manutenção recorrente."),
+      ("OS em aprovação há mais de 48h","SELECT count(*) n FROM work_orders WHERE status='review' AND finished_at<now()-interval '48 hours'","Considerar alerta de SLA e fila prioritária."),
+      ("OS em atendimento com agenda vencida","SELECT count(*) n FROM work_orders WHERE status IN ('assigned','in_progress') AND scheduled_at<now()","Considerar reagendamento, alerta e controle de atrasos."),
+      ("Cobranças vencidas em aberto","SELECT count(*) n FROM billing b JOIN work_orders w ON w.id=b.order_id WHERE w.status='billed' AND b.paid_at IS NULL AND b.due_date<CURRENT_DATE","Considerar rotina de cobrança e acompanhamento."),
+    ]
+    for name,sql,advice in checks:
+        try:
+            with db() as c:
+                c.execute("SET TRANSACTION READ ONLY")
+                c.execute("SET LOCAL statement_timeout='10s'")
+                n=c.execute(sql).fetchone()["n"]
+            finding(name,n,advice)
+        except Exception as exc:
+            findings.append((name,None,"Revisar compatibilidade do esquema: "+type(exc).__name__))
+            print("NÃO AVALIADO | "+name+" | "+type(exc).__name__,flush=True)
+    print(f"AUDITORIA | {len(findings)} pontos de atenção (inclui indicadores operacionais, não necessariamente defeitos).",flush=True)
+
+def summarize_timings():
+    if not timings:return
+    ordered=sorted(timings,key=lambda t:t[1],reverse=True)
+    values=sorted(t[1] for t in timings)
+    p95=values[max(0,(len(values)*95+99)//100-1)]
+    print(f"DESEMPENHO | {len(values)} chamadas | p95={p95:.3f}s | máximo={values[-1]:.3f}s",flush=True)
+    for endpoint,elapsed in ordered[:10]:print(f"LATÊNCIA | {elapsed:.3f}s | {endpoint}",flush=True)
+    if p95>1:print("MELHORIA | p95 acima de 1s nesta execução; investigar índices, consultas e carga antes de concluir gargalo.",flush=True)
+    print("COBERTURA | API/DB; não substitui teste interativo de mobile, assinatura por toque, acessibilidade ou envio real de mensagens.",flush=True)
+
 if __name__=="__main__":
+    if "--audit-only" in sys.argv:
+        audit_only()
+        sys.exit(0)
     try:main()
     except Exception as exc:
         print(f"FALHA após {len(results)} verificações | {phase} | {exc}",file=sys.stderr,flush=True)
         sys.exit(1)
     finally:
+        summarize_timings()
         if created_tenants:
             try:
                 with db() as c:
