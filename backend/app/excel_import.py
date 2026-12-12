@@ -1,5 +1,8 @@
 """Validated XLSX import for customer and equipment records."""
 import base64, binascii, io, re, zipfile
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from psycopg.errors import UniqueViolation
 from xml.etree.ElementTree import ParseError
 from openpyxl.utils.exceptions import InvalidFileException
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,21 +11,27 @@ from pydantic import BaseModel, Field, ValidationError
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
-from app.main import db, operational, access, models, defaults
+from app.main import db, operational, access, models, defaults, NewUser, available_profiles, password_hash
+from app.operations import Contract
 
 router=APIRouter(prefix="/api/records")
 MAX_BYTES=2*1024*1024
 MAX_ROWS=1000
 FIELDS={
  "customers":[("name","Nome / razão social"),("kind","Tipo de pessoa (PF/PJ)"),("document","CPF / CNPJ"),("trade_name","Nome fantasia"),("email","E-mail"),("phone","Telefone / WhatsApp"),("contact_name","Responsável"),("alternate_phone","Telefone alternativo"),("billing_email","E-mail financeiro"),("state_registration","Inscrição estadual"),("municipal_registration","Inscrição municipal"),("postal_code","CEP"),("street","Logradouro"),("street_number","Número"),("complement","Complemento"),("district","Bairro"),("city","Cidade"),("state","UF"),("notes","Observações")],
- "equipment":[("site_id","ID do local"),("name","Identificação do equipamento"),("kind","Tipo de equipamento"),("brand","Fabricante"),("model","Modelo"),("serial","Número de série"),("location","Local de instalação")]
+ "equipment":[("site_id","ID do local"),("name","Identificação do equipamento"),("kind","Tipo de equipamento"),("brand","Fabricante"),("model","Modelo"),("serial","Número de série"),("location","Local de instalação")],
+ "contracts":[("name","Nome do contrato"),("customer_id","ID do cliente"),("site_id","ID do local"),("equipment_id","ID do equipamento (opcional)"),("starts","Início"),("ends","Fim"),("monthly","Mensalidade"),("interval_days","Periodicidade (dias)"),("next_date","Próxima preventiva")],
+ "users":[("name","Nome"),("email","E-mail"),("password","Senha inicial"),("role","ID do perfil padrão"),("roles","IDs dos perfis adicionais (separados por ;)")]
 }
-REQUIRED={"customers":{"name","kind"},"equipment":{"site_id","name","kind"}}
+REQUIRED={"customers":{"name","kind"},"equipment":{"site_id","name","kind"},"contracts":{"name","customer_id","site_id","starts","ends","monthly","interval_days","next_date"},"users":{"name","email","password","role"}}
+IMPORT_MODELS={**models,"contracts":Contract,"users":NewUser}
+def max_rows(resource):return 100 if resource=="users" else MAX_ROWS
 class Batch(BaseModel):
-    content:str=Field(min_length=1,max_length=2800000)
+    content:str=Field(repr=False)
     confirm:bool=False
 def permission(resource,u):
     if resource not in FIELDS:raise HTTPException(404,"Importação indisponível")
+    if resource=="users" and u["role"]!="admin":raise HTTPException(403,"Somente administradores podem importar usuários")
     if not access(u,resource):raise HTTPException(403,"Módulo não autorizado")
 def sheet(ws,headers,rows):
     ws.append(headers)
@@ -43,23 +52,38 @@ def template(resource:str,u=Depends(operational)):
     wb=Workbook();ws=wb.active;ws.title="Importação"
     sheet(ws,[label for _,label in FIELDS[resource]],[])
     for i,(k,_) in enumerate(FIELDS[resource],1):
-        if k!="site_id":ws.column_dimensions[get_column_letter(i)].number_format="@"
+        if k not in ("site_id","customer_id","equipment_id","interval_days","monthly"):ws.column_dimensions[get_column_letter(i)].number_format="@"
     guide=wb.create_sheet("Instruções")
-    lines=["Preencha apenas a aba Importação; preserve os títulos das colunas.","Uma linha por registro. Limite: 1.000 linhas e arquivo de 2 MB.","Não use fórmulas, células mescladas ou macros.","Documento, telefone, CEP e número de série devem ser texto para preservar zeros.","Campos obrigatórios: "+", ".join(label for k,label in FIELDS[resource] if k in REQUIRED[resource]),"A validação não grava registros; confirme a importação somente após revisar.","Duplicados são rejeitados; registros existentes não são atualizados."]
+    lines=["Preencha apenas a aba Importação; preserve os títulos das colunas.",f"Uma linha por registro. Limite: {max_rows(resource)} linhas e arquivo de 2 MB.","Não use fórmulas, células mescladas ou macros.","Documento, telefone, CEP e número de série devem ser texto para preservar zeros.","Campos obrigatórios: "+", ".join(label for k,label in FIELDS[resource] if k in REQUIRED[resource]),"A validação não grava registros; confirme a importação somente após revisar.","Duplicados são rejeitados; registros existentes não são atualizados."]
     if resource=="customers":lines.append("Tipo de pessoa: PF (física) ou PJ (jurídica). UF: duas letras.")
-    else:
+    elif resource=="equipment":
         lines.append("Use o ID do local e o tipo exatamente como nas abas de referência. Cadastre os locais antes de importar.")
         with db() as c:
             sites=c.execute("SELECT s.id,cu.name AS customer,s.name,s.address FROM sites s JOIN customers cu ON cu.id=s.customer_id AND cu.company_id=s.company_id WHERE s.company_id=%s ORDER BY cu.name,s.name",(u["company_id"],)).fetchall()
             types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(u["company_id"],)).fetchall()
         sheet(wb.create_sheet("Locais cadastrados"),["ID do local","Cliente","Local","Endereço"],[(r["id"],r["customer"],r["name"],r["address"]) for r in sites])
         sheet(wb.create_sheet("Tipos de equipamento"),["Tipo"],[(x,) for x in sorted(set(defaults)|{r["name"] for r in types})])
+    elif resource=="contracts":
+        lines.append("Use os IDs das abas de referência. Datas DD/MM/AAAA ou AAAA-MM-DD; a próxima preventiva deve estar dentro da vigência.")
+        lines.append("Mensalidade: número sem R$ (ex. 1500,50). Periodicidade: de 1 a 366 dias. Datas já vencidas podem gerar OS preventiva automaticamente.")
+        with db() as c:
+            customers=c.execute("SELECT id,name FROM customers WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+            sites=c.execute("SELECT id,customer_id,name FROM sites WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+            equipment=c.execute("SELECT id,site_id,name FROM equipment WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+        sheet(wb.create_sheet("Clientes"),["ID","Nome"],[(r["id"],r["name"]) for r in customers])
+        sheet(wb.create_sheet("Locais"),["ID","ID cliente","Nome"],[(r["id"],r["customer_id"],r["name"]) for r in sites])
+        sheet(wb.create_sheet("Equipamentos"),["ID","ID local","Nome"],[(r["id"],r["site_id"],r["name"]) for r in equipment])
+    elif resource=="users":
+        lines.extend(["Use o ID exato do perfil padrão; perfis adicionais opcionais separados por ponto e vírgula.","Senha inicial: de 12 a 128 caracteres, individual e forte. Não compartilhe a planilha; exclua a cópia com senhas após importar.","Contas existentes não são alteradas. Revise cuidadosamente perfis administrativos."])
+        with db() as c:profiles=available_profiles(c,u["company_id"])
+        sheet(wb.create_sheet("Perfis de acesso"),["ID do perfil","Nome"],[(k,v["name"]) for k,v in profiles.items()])
     sheet(guide,["Como preencher"],[(x,) for x in lines]);guide.column_dimensions["A"].width=110
     output=io.BytesIO();wb.save(output)
     return StreamingResponse(iter([output.getvalue()]),media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":f"attachment; filename=modelo-{resource}.xlsx","Cache-Control":"no-store"})
 
 def parse(resource,content):
     try:
+        if not content or len(content)>2800000:raise ValueError("Arquivo superior ao limite")
         raw=base64.b64decode(content,validate=True)
         if len(raw)>MAX_BYTES:raise ValueError("Arquivo superior a 2 MB")
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -70,8 +94,8 @@ def parse(resource,content):
     try:
         if "Importação" not in wb.sheetnames:raise HTTPException(422,"Use a aba Importação do modelo")
         ws=wb["Importação"];fields=FIELDS[resource]
-        if (ws.max_row or 0)>MAX_ROWS+1 or (ws.max_column or 0)>len(fields):raise HTTPException(422,"Limite de 1.000 linhas; preserve as colunas do modelo")
-        iterator=ws.iter_rows(max_col=len(fields),max_row=MAX_ROWS+1)
+        if (ws.max_row or 0)>max_rows(resource)+1 or (ws.max_column or 0)>len(fields):raise HTTPException(422,f"Limite de {max_rows(resource)} linhas; preserve as colunas do modelo")
+        iterator=ws.iter_rows(max_col=len(fields),max_row=max_rows(resource)+1)
         first=next(iterator)
         if [str(cell.value or "").strip() for cell in first]!=[label for _,label in fields]:raise HTTPException(422,"Cabeçalho diferente do modelo. Baixe uma nova planilha.")
         rows=[]
@@ -83,10 +107,28 @@ def parse(resource,content):
                     value=cell.value
                     if getattr(cell,"data_type",None)=="f":raise ValueError(f"{label}: fórmulas não permitidas")
                     if value is None or str(value).strip()=="":continue
-                    if key=="site_id":
+                    if key in ("site_id","customer_id","equipment_id","interval_days"):
                         value=str(value).strip()
-                        if not re.fullmatch(r"[0-9]+",value):raise ValueError("ID do local deve ser um número inteiro")
+                        if not re.fullmatch(r"[0-9]+",value):raise ValueError(f"{label}: informe um número inteiro positivo")
                         data[key]=int(value)
+                        if data[key]<=0:raise ValueError(f"{label}: informe um número positivo")
+                    elif key in ("starts","ends","next_date"):
+                        if isinstance(value,datetime):value=value.date()
+                        elif not isinstance(value,date):
+                            try:value=date.fromisoformat(str(value).strip())
+                            except ValueError:value=datetime.strptime(str(value).strip(),"%d/%m/%Y").date()
+                        data[key]=value
+                    elif key=="monthly":
+                        value=str(value).strip()
+                        if "," in value:value=value.replace(".","").replace(",",".")
+                        try:data[key]=Decimal(value)
+                        except InvalidOperation:raise ValueError("Mensalidade inválida")
+                        if not data[key].is_finite():raise ValueError("Mensalidade inválida")
+                    elif key=="roles":
+                        data[key]=list(dict.fromkeys(v.strip() for v in str(value).split(";") if v.strip()))
+                    elif key=="password":
+                        if not isinstance(value,str):raise ValueError("Senha inicial deve ser texto")
+                        data[key]=value
                     else:
                         if not isinstance(value,(str,int,float)) or isinstance(value,bool):raise ValueError(f"{label}: use texto")
                         if key in ("document","phone","alternate_phone","postal_code","serial") and not isinstance(value,str):
@@ -94,8 +136,12 @@ def parse(resource,content):
                         data[key]=str(value).strip()
                         if key in ("kind","state") and resource=="customers":data[key]=data[key].upper()
                 for key,label in fields:
-                    if key in REQUIRED[resource] and not data.get(key):raise ValueError(f"{label}: obrigatório")
-                rows.append((number,models[resource].model_validate(data).model_dump(),None))
+                    if key in REQUIRED[resource] and (key not in data or data[key]==""):raise ValueError(f"{label}: obrigatório")
+                if resource=="users":
+                    data["email"]=data["email"].strip().lower()
+                    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",data["email"]):raise ValueError("E-mail inválido")
+                    data["roles"]=list(dict.fromkeys([data["role"],*data.get("roles",[])]))
+                rows.append((number,IMPORT_MODELS[resource].model_validate(data).model_dump(),None))
             except ValidationError as exc:
                 rows.append((number,None,"; ".join(f"{dict(fields).get(str(e['loc'][0]),str(e['loc'][0]))}: valor inválido" for e in exc.errors())))
             except ValueError as exc:rows.append((number,None,str(exc)))
@@ -110,6 +156,8 @@ def keys(resource,r):
     if resource=="customers":
         doc=doc_key(r.get("document"))
         return [("documento",doc)] if doc else [("nome",norm(r["name"]),r["kind"])]
+    if resource=="users":return [("e-mail",norm(r["email"]))]
+    if resource=="contracts":return [("contrato",r["customer_id"],r["site_id"],norm(r["name"]))]
     result=[("identificação",r["site_id"],norm(r["name"]))]
     if norm(r.get("serial")):result.append(("número de série",norm(r["serial"])))
     return result
@@ -121,15 +169,28 @@ def import_records(resource:str,batch:Batch,u=Depends(operational)):
     errors=[];valid=[]
     with db() as c:
         if batch.confirm:c.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
-        existing=c.execute(f"SELECT * FROM {resource} WHERE company_id=%s",(cid,)).fetchall()
+        if resource=="users":
+            emails=[r["email"] for _,r,e in rows if r and not e]
+            existing=c.execute("SELECT email FROM users WHERE lower(email)=ANY(%s::text[])",(emails,)).fetchall()
+            profiles=available_profiles(c,cid)
+        else:existing=c.execute(f"SELECT * FROM {resource} WHERE company_id=%s",(cid,)).fetchall()
         known={k for r in existing for k in keys(resource,r)}
         if resource=="equipment":
             sites={r["id"] for r in c.execute("SELECT id FROM sites WHERE company_id=%s",(cid,)).fetchall()}
             types=set(defaults)|{r["name"] for r in c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment'",(cid,)).fetchall()}
+        if resource=="contracts":
+            sites_by_id={r["id"]:r["customer_id"] for r in c.execute("SELECT id,customer_id FROM sites WHERE company_id=%s",(cid,)).fetchall()}
+            equipment_by_id={r["id"]:r["site_id"] for r in c.execute("SELECT id,site_id FROM equipment WHERE company_id=%s",(cid,)).fetchall()}
         for line,row,error in rows:
             if not error and resource=="equipment":
                 if row["site_id"] not in sites:error="Local inexistente nesta empresa"
                 elif row["kind"] not in types:error="Tipo de equipamento não cadastrado"
+            if not error and resource=="contracts":
+                if sites_by_id.get(row["site_id"])!=row["customer_id"]:error="Cliente/local incompatível ou inexistente nesta empresa"
+                elif row["equipment_id"] is not None and equipment_by_id.get(row["equipment_id"])!=row["site_id"]:error="Equipamento não pertence ao local"
+                elif not row["starts"]<=row["next_date"]<=row["ends"]:error="Próxima preventiva fora da vigência"
+            if not error and resource=="users":
+                if any(k not in profiles for k in row["roles"]):error="Perfil de acesso inexistente nesta empresa"
             if not error:
                 duplicate=next((k for k in keys(resource,row) if k in known),None)
                 if duplicate:error="Registro duplicado: "+duplicate[0]
@@ -141,6 +202,11 @@ def import_records(resource:str,batch:Batch,u=Depends(operational)):
                 from app.main import seed
                 seed(c,cid)
             for row in valid:
+                if resource=="users":
+                    try:
+                        c.execute("INSERT INTO users(company_id,name,email,password_hash,role,roles,default_profile) VALUES(%s,%s,%s,%s,%s,%s,%s)",(cid,row["name"],row["email"],password_hash(row["password"]),profiles[row["role"]]["base_role"],row["roles"],row["role"]))
+                    except UniqueViolation:raise HTTPException(409,"E-mail já cadastrado; valide a planilha novamente.")
+                    continue
                 cols=",".join(row);placeholders=",".join(["%s"]*(len(row)+1))
                 c.execute(f"INSERT INTO {resource}(company_id,{cols}) VALUES({placeholders})",(cid,*row.values()))
     return {"total":len(rows),"valid":len(valid),"errors":errors,"imported":len(valid) if batch.confirm and not errors else 0}
