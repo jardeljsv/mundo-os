@@ -443,6 +443,8 @@ def overview(u=Depends(current)):
         "queue":[safe_row(r) for r in queue[:12]] if operational else [],
         "review":[safe_row(r) for r in rows if r["status"]=="review"][:12] if operational and role in ("admin","supervisor") else [],
         "technicians":sorted([{"name":k,"count":v} for k,v in Counter(r["technician"] for r in active if r.get("technician")).items()],key=lambda x:(-x["count"],x["name"])) if operational and role in ("admin","supervisor") else []}
+    if role=="technician" and operational:
+        result["active_by_kind"]={kind:sum(r["kind"]==kind for r in active) for kind in ("instalacao","corretiva","preventiva","vistoria")}
     if financial:
         def net(r):return (r.get("amount") or Decimal(0))-(r.get("discount") or Decimal(0))
         billed=[r for r in rows if r["status"]=="billed"]
