@@ -95,6 +95,22 @@ def listing(c,u):
         for r in rows:
             for k in ("amount","discount","due_date","paid_at"):r.pop(k,None)
     return rows
+@router.get("/orders/finance-list")
+def finance_list(u=Depends(current)):
+    if u["role"] not in ("admin","finance") or not access(u,"finance"):raise HTTPException(403,"Acesso restrito ao financeiro")
+    with db() as c:
+        return c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.request_source,
+            cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,sq.name AS queue,
+            b.amount,b.discount,b.due_date,b.paid_at,q.status AS quote_status,
+            CASE WHEN q.order_id IS NOT NULL THEN q.labor+q.materials-q.discount END AS quote_total,
+            CASE WHEN w.status<>'paid' THEN CASE WHEN b.order_id IS NOT NULL THEN b.amount-b.discount WHEN q.status='approved' THEN q.labor+q.materials-q.discount END END AS forecast_amount
+            FROM work_orders w JOIN customers cu ON cu.id=w.customer_id JOIN sites s ON s.id=w.site_id
+            LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
+            LEFT JOIN service_queues sq ON sq.id=w.queue_id AND sq.company_id=w.company_id
+            LEFT JOIN billing b ON b.order_id=w.id LEFT JOIN quotes q ON q.order_id=w.id
+            WHERE w.company_id=%s AND (w.status IN ('finance','billed','paid') OR q.order_id IS NOT NULL OR b.order_id IS NOT NULL)
+            ORDER BY w.id DESC""",(u["company_id"],)).fetchall()
+
 @router.get("/orders")
 def orders(u=Depends(current)):
     with db() as c:return listing(c,u)

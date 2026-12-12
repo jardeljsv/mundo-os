@@ -422,6 +422,7 @@ def overview(u=Depends(current)):
         rows=listing(c,u) if operational or financial else []
         calendar_rows=listing(c,{**u,"role":"operator"}) if role=="finance" and access(u,"agenda") else rows
         forecast=c.execute("""SELECT COALESCE(sum(CASE WHEN b.order_id IS NOT NULL THEN b.amount-b.discount ELSE q.labor+q.materials-q.discount END),0) AS total FROM work_orders w LEFT JOIN billing b ON b.order_id=w.id LEFT JOIN quotes q ON q.order_id=w.id AND q.status=\'approved\' WHERE w.company_id=%s AND w.status<>\'paid\'""",(u["company_id"],)).fetchone()["total"] if financial else None
+        quote_count=c.execute("SELECT count(*) AS total FROM work_orders w JOIN quotes q ON q.order_id=w.id WHERE w.company_id=%s AND w.status<>'paid'",(u["company_id"],)).fetchone()["total"] if financial else None
         records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if role=="admin" and access(u,t)}
     def day(r,key):return r[key].astimezone(tz).date() if r.get(key) else None
     def safe_row(r):
@@ -451,7 +452,7 @@ def overview(u=Depends(current)):
         paid=[r for r in rows if r["status"]=="paid"]
         overdue=[r for r in billed if r.get("due_date") and r["due_date"]<today]
         outstanding=sorted([r for r in rows if r["status"] in ("finance","billed")],key=lambda r:(r.get("due_date") or today,r["id"]))
-        result["finance"]={"forecast":forecast,"pending":sum(r["status"]=="finance" for r in rows),"billed":len(billed),"overdue_count":len(overdue),"receivable":sum((net(r) for r in billed),Decimal(0)),"overdue":sum((net(r) for r in overdue),Decimal(0)),"received_month":sum((net(r) for r in paid if day(r,"paid_at") and day(r,"paid_at").replace(day=1)==today.replace(day=1)),Decimal(0)),"rows":[{**safe_row(r),"amount":net(r) if r.get("amount") is not None else None,"due_date":r.get("due_date")} for r in outstanding[:12]]}
+        result["finance"]={"forecast":forecast,"quote_count":quote_count,"pending":sum(r["status"]=="finance" for r in rows),"billed":len(billed),"overdue_count":len(overdue),"receivable":sum((net(r) for r in billed),Decimal(0)),"overdue":sum((net(r) for r in overdue),Decimal(0)),"received_month":sum((net(r) for r in paid if day(r,"paid_at") and day(r,"paid_at").replace(day=1)==today.replace(day=1)),Decimal(0)),"rows":[{**safe_row(r),"amount":net(r) if r.get("amount") is not None else None,"due_date":r.get("due_date")} for r in outstanding[:12]]}
     return result
 
 @app.get("/api/dashboard")
