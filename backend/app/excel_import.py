@@ -74,7 +74,7 @@ def template(resource:str,u=Depends(operational)):
         sheet(wb.create_sheet("Locais"),["ID","ID cliente","Nome"],[(r["id"],r["customer_id"],r["name"]) for r in sites])
         sheet(wb.create_sheet("Equipamentos"),["ID","ID local","Nome"],[(r["id"],r["site_id"],r["name"]) for r in equipment])
     elif resource=="users":
-        lines.extend(["Use o ID exato do perfil padrão; perfis adicionais opcionais separados por ponto e vírgula.","Senha inicial: de 12 a 128 caracteres, individual e forte. Não compartilhe a planilha; exclua a cópia com senhas após importar.","Contas existentes não são alteradas. Revise cuidadosamente perfis administrativos."])
+        lines.extend(["Use o ID exato do perfil padrão; perfis adicionais opcionais separados por ponto e vírgula.","No assistente inteligente, deixe a coluna de senha vazia: as credenciais serão geradas na confirmação. Apenas a API de importação legada exige senha inicial.","Contas existentes não são alteradas. Revise cuidadosamente perfis administrativos."])
         with db() as c:profiles=available_profiles(c,u["company_id"])
         sheet(wb.create_sheet("Perfis de acesso"),["ID do perfil","Nome"],[(k,v["name"]) for k,v in profiles.items()])
     sheet(guide,["Como preencher"],[(x,) for x in lines]);guide.column_dimensions["A"].width=110
@@ -165,16 +165,23 @@ def keys(resource,r):
 @router.post("/{resource}/import")
 def import_records(resource:str,batch:Batch,u=Depends(operational)):
     permission(resource,u)
-    rows=parse(resource,batch.content);cid=u["company_id"]
+    rows=parse(resource,batch.content)
+    return process_rows(resource,rows,batch.confirm,u)
+
+def process_rows(resource,rows,confirm,u,skip_duplicates=False,history=False,update_lines=()):
+    cid=u["company_id"];skipped=0;updates=[];processed=[]
     errors=[];valid=[]
     with db() as c:
-        if batch.confirm:c.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
+        if confirm:c.execute("SELECT pg_advisory_xact_lock(%s)",(cid,))
         if resource=="users":
             emails=[r["email"] for _,r,e in rows if r and not e]
             existing=c.execute("SELECT email FROM users WHERE lower(email)=ANY(%s::text[])",(emails,)).fetchall()
             profiles=available_profiles(c,cid)
         else:existing=c.execute(f"SELECT * FROM {resource} WHERE company_id=%s",(cid,)).fetchall()
-        known={k for r in existing for k in keys(resource,r)}
+        matches={}
+        for r in existing:
+            for k in keys(resource,r):matches.setdefault(k,[]).append(r)
+        known=set(matches);seen=set();updated_ids=set()
         if resource=="equipment":
             sites={r["id"] for r in c.execute("SELECT id FROM sites WHERE company_id=%s",(cid,)).fetchall()}
             types=set(defaults)|{r["name"] for r in c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment'",(cid,)).fetchall()}
@@ -193,14 +200,26 @@ def import_records(resource:str,batch:Batch,u=Depends(operational)):
                 if any(k not in profiles for k in row["roles"]):error="Perfil de acesso inexistente nesta empresa"
             if not error:
                 duplicate=next((k for k in keys(resource,row) if k in known),None)
-                if duplicate:error="Registro duplicado: "+duplicate[0]
+                if duplicate:
+                    row_keys=keys(resource,row)
+                    candidates={r["id"] for k in row_keys for r in matches.get(k,[]) if "id" in r}
+                    if line in update_lines and resource=="customers" and len(candidates)==1 and not any(k in seen for k in row_keys) and not candidates.intersection(updated_ids):
+                        target=next(iter(candidates));updates.append((target,row));updated_ids.add(target);seen.update(row_keys);continue
+                    if skip_duplicates and line not in update_lines:
+                        skipped+=1;continue
+                    error="Registro duplicado: "+duplicate[0]
+            if not error and line in update_lines:error="Atualização requer duplicidade única de cliente existente"
             if error:errors.append({"line":line,"message":error})
             else:
-                known.update(keys(resource,row));valid.append(row)
-        if batch.confirm and not errors:
+                known.update(keys(resource,row));seen.update(keys(resource,row));valid.append(row);processed.append((line,row))
+        if confirm and not errors:
             if resource=="equipment":
                 from app.main import seed
                 seed(c,cid)
+            for target,row in updates:
+                # Only explicitly selected client rows; tenant scoped, no account or contract changes.
+                values={k:v for k,v in row.items() if v not in ("",None)}
+                c.execute("UPDATE customers SET "+",".join(k+"=%s" for k in values)+" WHERE company_id=%s AND id=%s",(*values.values(),cid,target))
             for row in valid:
                 if resource=="users":
                     try:
@@ -209,4 +228,6 @@ def import_records(resource:str,batch:Batch,u=Depends(operational)):
                     continue
                 cols=",".join(row);placeholders=",".join(["%s"]*(len(row)+1))
                 c.execute(f"INSERT INTO {resource}(company_id,{cols}) VALUES({placeholders})",(cid,*row.values()))
-    return {"total":len(rows),"valid":len(valid),"errors":errors,"imported":len(valid) if batch.confirm and not errors else 0}
+        if history and confirm and not errors:
+            c.execute("INSERT INTO import_history(company_id,user_id,resource,total,imported,updated,skipped) VALUES(%s,%s,%s,%s,%s,%s,%s)",(cid,u["id"],resource,len(rows),len(valid),len(updates),skipped))
+    return {"total":len(rows),"valid":len(valid)+len(updates),"errors":errors,"imported":len(valid) if confirm and not errors else 0,"will_update":len(updates),"updated":len(updates) if confirm and not errors else 0,"skipped":skipped,"credentials":[{"email":r["email"],"password":r["password"]} for _,r in processed] if history and confirm and not errors and resource=="users" else []}

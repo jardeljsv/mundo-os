@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS equipment(id bigint GENERATED ALWAYS AS IDENTITY PRIM
         migrate_operations(c)
         from app.integrations import migrate as migrate_integrations
         migrate_integrations(c)
+        from app.import_wizard import migrate as migrate_import_wizard
+        migrate_import_wizard(c)
     yield
 
 app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -498,3 +500,6 @@ app.include_router(integrations_router)
 
 from app.excel_import import router as excel_import_router
 app.include_router(excel_import_router)
+
+from app.import_wizard import router as import_wizard_router
+app.include_router(import_wizard_router)
