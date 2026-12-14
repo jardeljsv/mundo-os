@@ -216,7 +216,7 @@ def admin(u=Depends(current)):
 def health():
     with db() as c:
         c.execute("SELECT 1")
-    return {"status":"ok","database":"ok","version":app.version}
+    return {"status":"ok","database":"ok","version":app.version,"edition":"serseguro"}
 
 @app.post("/api/login")
 def login(data: Login):
@@ -417,6 +417,7 @@ def check_refs(c,resource,values,cid):
             raise HTTPException(422,"Tipo de equipamento inválido")
 @app.get("/api/dashboard/overview")
 def overview(u=Depends(current)):
+    if u["role"]=="operator":raise HTTPException(403,"Visão geral indisponível para o Operador")
     from app.workflow import listing
     from datetime import datetime
     from zoneinfo import ZoneInfo
@@ -466,6 +467,7 @@ def overview(u=Depends(current)):
 
 @app.get("/api/dashboard")
 def dashboard(u=Depends(current)):
+    if u["role"]=="operator":raise HTTPException(403,"Visão geral indisponível para o Operador")
     with db() as c:
         return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if access(u,t)}
 

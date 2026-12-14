@@ -145,11 +145,14 @@ def main():
     req(path,supervisor,{**order,"title":"Manutenção editada HML"},method="PUT")
     check("Pesquisa global autorizada",any(x["id"]==oid and x["page"]=="orders" for x in req("/search?q=Manuten",operator)))
     check("Pesquisa não cruza empresas",not req("/search?q=Manuten",b))
-    check("Agenda operador",any(x["id"]==oid for x in req("/dashboard/overview",operator)["calendar"]))
+    req("/dashboard/overview",operator,expected=403)
+    req("/dashboard",operator,expected=403)
+    check("Operador acompanha OS sem visão geral",any(x["id"]==oid for x in req("/orders",operator)))
+    check("Agenda permanece disponível",any(x["id"]==oid for x in req("/operations/dashboard",operator)["agenda"]))
     req(path+"/assign",supervisor,{"technician_id":roles["technician3"][0]},expected=422)
     req(path,b,expected=404);req(path,other,expected=404)
     req(path+"/assign",supervisor,{"technician_id":tid})
-    for who in (a,supervisor,operator,tech):
+    for who in (a,supervisor,tech):
         overview=req("/dashboard/overview",who)
         check("Indicador corretiva segue escopo",overview["active_by_kind"]["corretiva"]==1)
     check("Outro técnico não recebe OS nos cards",req("/dashboard/overview",other)["active_by_kind"]["corretiva"]==0)
@@ -225,7 +228,7 @@ def main():
     for k in ("preventiva","vistoria"):
         new=req("/orders",operator,{**order,"title":"Tipo "+k+" HML","kind":k},expected=201)["id"]
         req(f"/orders/{new}/assign",supervisor,{"technician_id":tid})
-    for who in (a,supervisor,operator,tech):
+    for who in (a,supervisor,tech):
         dash=req("/dashboard/overview",who)
         check("Cards preventiva e vistoria",dash["active_by_kind"]["preventiva"]==1 and dash["active_by_kind"]["vistoria"]==1)
     check("Cards técnico isolam outros técnicos",all(v==0 for v in req("/dashboard/overview",other)["active_by_kind"].values()))
@@ -249,6 +252,9 @@ def main():
     req("/portal/requests",portal_login,{**new_site_req,"equipment_type":"Tipo inexistente"},expected=422)
     new_site_id=req("/portal/requests",portal_login,new_site_req,expected=201)["id"]
     check("Pedido sem ativo cadastrado",req(f"/orders/{new_site_id}",a)["requested_equipment_type"]=="Câmera HML")
+    automatic_portal=req("/portal/requests",portal_login,{**request,"site_id":None,"equipment_type":"Câmera HML"},expected=201)["id"]
+    check("Portal sem unidade usa endereço geral","Rua de teste" in req(f"/orders/{automatic_portal}",a)["service_address"])
+    check("Portal mostra endereço cadastral","Rua de teste" in req("/portal",portal_login)["customer"]["address"])
     req("/portal/logout",portal_login,{})
     req("/portal",portal_login,expected=401)
     portal=req("/operations/portal",a,{"customer_id":customer,"days":1})["token"]
@@ -371,6 +377,22 @@ def main():
     check("Histórico não expõe credenciais",all("password" not in r and "credentials" not in r for r in req("/records/users/import/history",a)))
     req("/records/users/import/history",supervisor,expected=403)
     req("/logout",generated_token,{})
+    # SerSeguro: cadastro direto e endereço sem selecionar unidade.
+    quick={"name":"Cliente rápido "+RUN,"kind":"PF","street":"Rua de homologação","street_number":"42","city":"Brasília","state":"DF"}
+    req("/orders/customer",tech,quick,expected=403)
+    fast=req("/orders/customer",operator,quick,expected=201)
+    check("Cadastro rápido aparece na base geral",any(r["id"]==fast["id"] for r in req("/records/customers",a)))
+    check("Cadastro rápido isolado",not any(r["id"]==fast["id"] for r in req("/records/customers",b)))
+    simple={"customer_id":fast["id"],"title":"OS sem local HML","description":"Cadastro rápido e endereço automático","kind":"corretiva","priority":"normal"}
+    req("/orders",b,simple,expected=422)
+    req("/orders",operator,{**simple,"equipment_id":equipment},expected=422)
+    fast_order=req("/orders",operator,simple,expected=201)["id"]
+    detail_fast=req(f"/orders/{fast_order}",a)
+    check("Endereço cadastral automático",detail_fast["customer_id"]==fast["id"] and "Rua de homologação, 42" in detail_fast["service_address"] and detail_fast["site_id"]>0)
+    req(f"/orders/{fast_order}",a,{**simple,"title":"OS sem local editada HML"},method="PUT")
+    check("Edição sem local preserva endereço",req(f"/orders/{fast_order}",a)["service_address"]==detail_fast["service_address"])
+    auto_equipment=req("/orders",operator,{**simple,"customer_id":customer,"equipment_id":equipment},expected=201)["id"]
+    check("Ativo mantém vínculo interno ao local",req(f"/orders/{auto_equipment}",a)["site_id"]==site)
     req("/logout",tech,{})
     req("/me",tech,expected=401)
     # Revoke all other test sessions without exposing credentials.

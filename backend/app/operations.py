@@ -6,7 +6,7 @@ from fastapi import APIRouter,Depends,HTTPException,Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel,Field,ConfigDict
 from app.main import db,current,access
-from app.workflow import get,require,event,state,listing
+from app.workflow import get,require,event,state,listing,resolve_customer_site,customer_address
 router=APIRouter(prefix="/api")
 def migrate(c):
     c.execute("""
@@ -288,7 +288,8 @@ def portal(authorization:str=Header(default="")):
         from app.main import seed
         seed(c,p["company_id"])
         types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(p["company_id"],)).fetchall()
-        return {"equipment_types":[r["name"] for r in types],"customer":c.execute("SELECT name FROM customers WHERE company_id=%s AND id=%s",args).fetchone(),"orders":c.execute("SELECT id,title,status,scheduled_at,(SELECT COALESCE(json_agg(json_build_object('id',a.id,'name',a.name,'size',octet_length(a.content)) ORDER BY a.id),'[]') FROM request_attachments a WHERE a.order_id=work_orders.id) AS attachments,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+        customer=c.execute("SELECT * FROM customers WHERE company_id=%s AND id=%s",args).fetchone()
+        return {"equipment_types":[r["name"] for r in types],"customer":{"name":customer["name"],"address":customer_address(customer)},"orders":c.execute("SELECT id,title,status,scheduled_at,(SELECT COALESCE(json_agg(json_build_object('id',a.id,'name',a.name,'size',octet_length(a.content)) ORDER BY a.id),'[]') FROM request_attachments a WHERE a.order_id=work_orders.id) AS attachments,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
 class RequestAttachment(Input):
     name:str=Field(min_length=1,max_length=180)
     content:str=Field(max_length=2800000)
@@ -358,8 +359,10 @@ def portal_request(d:PortalRequest,authorization:str=Header(default="")):
         if count>=10:raise HTTPException(429,"Limite diário de solicitações atingido")
         from app.main import seed
         seed(c,cid)
-        site_id=d.site_id
-        if site_id is None:
+        site_id=d.site_id;service_address=None
+        if site_id is None and not d.new_site_name and not d.new_site_address:
+            site_id,service_address=resolve_customer_site(c,cid,customer,d.equipment_id)
+        elif site_id is None:
             if not d.new_site_name or not d.new_site_address or d.equipment_id is not None:raise HTTPException(422,"Informe o novo local e seu endereço")
             site_id=c.execute("INSERT INTO sites(company_id,customer_id,name,address) VALUES(%s,%s,%s,%s) RETURNING id",(cid,customer,d.new_site_name,d.new_site_address)).fetchone()["id"]
         elif not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,site_id)).fetchone():raise HTTPException(422,"Local inválido")
@@ -371,6 +374,7 @@ def portal_request(d:PortalRequest,authorization:str=Header(default="")):
         if equipment_type and not c.execute("SELECT id FROM catalog WHERE company_id=%s AND category='equipment' AND name=%s",(cid,equipment_type)).fetchone():raise HTTPException(422,"Tipo de equipamento inválido")
         r=c.execute("""INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,request_source,requester_name,requested_equipment_type)
         VALUES(%s,%s,%s,%s,%s,%s,%s,'normal','portal',%s,%s) RETURNING id,status""",(cid,customer,site_id,d.equipment_id,d.title,d.description,d.kind,d.requester_name,equipment_type)).fetchone()
+        if service_address:c.execute("UPDATE work_orders SET service_address=%s WHERE id=%s",(service_address,r["id"]))
         for name,raw in validate_attachments(d.attachments):
             c.execute("INSERT INTO request_attachments(order_id,name,content) VALUES(%s,%s,%s)",(r["id"],name,raw))
         return r

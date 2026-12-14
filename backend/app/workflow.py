@@ -6,7 +6,7 @@ from decimal import Decimal
 from datetime import datetime, date
 import csv, io, re, base64, smtplib, os
 from email.message import EmailMessage
-from app.main import db,current,access,available_profiles
+from app.main import db,current,access,available_profiles,Customer,create_record
 
 router=APIRouter(prefix="/api")
 def migrate(c):
@@ -27,6 +27,7 @@ def migrate(c):
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, company_id bigint NOT NULL REFERENCES companies(id),
  order_id bigint NOT NULL REFERENCES work_orders(id), actor_id bigint NOT NULL REFERENCES users(id),
  action text NOT NULL, detail text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now());
+ ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS service_address text;
  ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signature text;
  ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS technician_signed_at timestamptz;
  CREATE TABLE IF NOT EXISTS service_queues(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,company_id bigint NOT NULL REFERENCES companies(id),name text NOT NULL,UNIQUE(company_id,name));
@@ -39,7 +40,7 @@ class Input(BaseModel):
 class Order(Input):
     queue_id:int|None=None
     customer_id:int=Field(gt=0)
-    site_id:int=Field(gt=0)
+    site_id:int|None=Field(default=None,gt=0)
     equipment_id:int|None=None
     title:str=Field(min_length=1,max_length=160)
     description:str=Field(min_length=1,max_length=4000)
@@ -87,7 +88,7 @@ def scope(u):
 def listing(c,u):
     where,params=scope(u)
     rows=c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.created_at,w.technician_id,w.queue_id,w.request_source,w.requester_name,w.requested_equipment_type,
-    cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,sq.name AS queue,
+    cu.name AS customer,s.name AS site,COALESCE(w.service_address,s.address) AS service_address,e.name AS equipment,t.name AS technician,sq.name AS queue,
     b.amount,b.discount,b.due_date,b.paid_at FROM work_orders w JOIN customers cu ON cu.id=w.customer_id
     JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id LEFT JOIN users t ON t.id=w.technician_id
     LEFT JOIN service_queues sq ON sq.id=w.queue_id AND sq.company_id=w.company_id LEFT JOIN billing b ON b.order_id=w.id WHERE w.company_id=%s"""+where+" ORDER BY w.id DESC",(u["company_id"],*params)).fetchall()
@@ -100,7 +101,7 @@ def finance_list(u=Depends(current)):
     if u["role"] not in ("admin","finance") or not access(u,"finance"):raise HTTPException(403,"Acesso restrito ao financeiro")
     with db() as c:
         return c.execute("""SELECT w.id,w.title,w.status,w.priority,w.kind,w.scheduled_at,w.request_source,
-            cu.name AS customer,s.name AS site,e.name AS equipment,t.name AS technician,sq.name AS queue,
+            cu.name AS customer,s.name AS site,COALESCE(w.service_address,s.address) AS service_address,e.name AS equipment,t.name AS technician,sq.name AS queue,
             b.amount,b.discount,b.due_date,b.paid_at,q.status AS quote_status,
             CASE WHEN q.order_id IS NOT NULL THEN q.labor+q.materials-q.discount END AS quote_total,
             CASE WHEN w.status<>'paid' THEN CASE WHEN b.order_id IS NOT NULL THEN b.amount-b.discount WHEN q.status='approved' THEN q.labor+q.materials-q.discount END END AS forecast_amount
@@ -120,14 +121,50 @@ def technician_profiles(c,cid):
 def technicians(u=Depends(current)):
     require(u,"admin","supervisor")
     with db() as c:return c.execute("SELECT id,name FROM users WHERE company_id=%s AND COALESCE(roles,ARRAY[role]) && %s::text[] AND active ORDER BY name",(u["company_id"],technician_profiles(c,u["company_id"]))).fetchall()
+def customer_address(row):
+    street=", ".join(x for x in (row.get("street"),row.get("street_number")) if x)
+    city=" - ".join(x for x in (row.get("city"),row.get("state")) if x)
+    return " · ".join(x for x in (street,row.get("complement"),row.get("district"),city,("CEP "+row["postal_code"]) if row.get("postal_code") else "") if x) or "Endereço não informado no cadastro do cliente"
+
+def resolve_customer_site(c,cid,customer_id,equipment_id=None):
+    # The local remains an internal FK; the address displayed in the OS is a snapshot of the customer record.
+    customer=c.execute("SELECT * FROM customers WHERE company_id=%s AND id=%s FOR UPDATE",(cid,customer_id)).fetchone()
+    if not customer:raise HTTPException(422,"Cliente inválido")
+    address=customer_address(customer)
+    if equipment_id is not None:
+        asset=c.execute("SELECT e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s AND s.customer_id=%s AND e.id=%s",(cid,customer_id,equipment_id)).fetchone()
+        if not asset:raise HTTPException(422,"Equipamento incompatível com o cliente")
+        return asset["site_id"],address
+    site=c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY id LIMIT 1",(cid,customer_id)).fetchone()
+    if not site:
+        site=c.execute("INSERT INTO sites(company_id,customer_id,name,address) VALUES(%s,%s,'Endereço cadastral',%s) RETURNING id",(cid,customer_id,address)).fetchone()
+    return site["id"],address
+
+def order_values(c,u,d):
+    v=d.model_dump()
+    cid=u["company_id"]
+    if d.site_id is None:
+        v["site_id"],v["service_address"]=resolve_customer_site(c,cid,d.customer_id,d.equipment_id)
+    else:
+        # Legacy callers can still supply the local explicitly, with the original validation.
+        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
+        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
+        v["service_address"]=None
+    return v
+
+@router.post("/orders/customer",status_code=201)
+def quick_customer(d:Customer,u=Depends(current)):
+    require(u,"admin","supervisor","operator")
+    if not access(u,"orders") or not access(u,"customers"):raise HTTPException(403,"Acesso restrito")
+    if not d.street or not d.city:raise HTTPException(422,"Informe logradouro e cidade do cliente")
+    return create_record("customers",d.model_dump(),u)
+
 @router.post("/orders",status_code=201)
 def create(d:Order,u=Depends(current)):
     require(u,"admin","supervisor","operator")
     with db() as c:
-        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(u["company_id"],d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
-        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(u["company_id"],d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
         validate_queue(c,u,d.queue_id)
-        v=d.model_dump();cols=",".join(v);p=",".join(["%s"]*(len(v)+1))
+        v=order_values(c,u,d);cols=",".join(v);p=",".join(["%s"]*(len(v)+1))
         row=c.execute(f"INSERT INTO work_orders(company_id,{cols}) VALUES({p}) RETURNING id",(u["company_id"],*v.values())).fetchone()
         event(c,u,row["id"],"created");return row
 
@@ -177,9 +214,7 @@ def edit_order(i:int,d:Order,u=Depends(current)):
         row=get(c,u,i,True);state(row,"open","assigned")
         validate_queue(c,u,d.queue_id)
         if row.get("technician_id") and d.queue_id and not c.execute("SELECT 1 FROM queue_technicians WHERE queue_id=%s AND user_id=%s",(d.queue_id,row["technician_id"])).fetchone():raise HTTPException(422,"Técnico atual não pertence à nova fila")
-        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(u["company_id"],d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
-        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(u["company_id"],d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
-        v=d.model_dump()
+        v=order_values(c,u,d)
         c.execute("UPDATE work_orders SET "+",".join(k+"=%s" for k in v)+" WHERE id=%s",(*v.values(),i))
         event(c,u,i,"edited")
     return {"ok":True}
@@ -402,6 +437,8 @@ def order_pdf(i:int,u=Depends(current)):
         JOIN sites s ON s.id=w.site_id LEFT JOIN equipment e ON e.id=w.equipment_id
         LEFT JOIN users t ON t.id=w.technician_id LEFT JOIN users ap ON ap.id=w.approved_by
         WHERE w.id=%s AND w.company_id=%s""",(i,u["company_id"])).fetchone()
+        if row.get("service_address"):
+            info["address"]=row["service_address"];info["site"]="Endereço cadastral"
         info["materials"]=c.execute("SELECT name,quantity,unit_price FROM order_materials WHERE order_id=%s ORDER BY id",(i,)).fetchall()
         info["show_values"]=u["role"]=="customer" or (u["role"] in ("admin","finance") and access(u,"finance"))
         info["quote"]=c.execute("SELECT labor,materials,discount,status FROM quotes WHERE order_id=%s",(i,)).fetchone() if info["show_values"] else None
