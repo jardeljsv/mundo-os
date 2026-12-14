@@ -171,7 +171,7 @@ def main():
     check("Operador acompanha OS sem visão geral",any(x["id"]==oid for x in req("/orders",operator)))
     agenda_row=next(x for x in req("/operations/dashboard",operator)["agenda"] if x["id"]==oid)
     calendar_row=next(x for x in req("/dashboard/overview",a)["calendar"] if x["id"]==oid)
-    check("Agenda e calendário entregam cliente, endereço e horário",all(x["customer"]==c["name"] and x["service_address"] and x["scheduled_at"] for x in (agenda_row,calendar_row)))
+    check("Agenda e calendário entregam cliente, endereço, horário e tipo",all(x["customer"]==c["name"] and x["service_address"] and x["scheduled_at"] and x["kind"]=="corretiva" for x in (agenda_row,calendar_row)))
     req(path+"/assign",supervisor,{"technician_id":roles["technician3"][0]},expected=422)
     req(path,b,expected=404);req(path,other,expected=404)
     req(path+"/assign",supervisor,{"technician_id":tid})
@@ -239,6 +239,7 @@ def main():
     req("/audit",tech,expected=403)
     # Independent path without a quote; verify all four types and actual financial persistence.
     manual=req("/orders",operator,{**order,"title":"Instalação sem orçamento HML","kind":"instalacao"},expected=201)["id"]
+    check("Calendário identifica instalação",any(r["id"]==manual and r["kind"]=="instalacao" for r in req("/dashboard/overview",a)["calendar"]))
     mp=f"/orders/{manual}"
     req(mp+"/assign",supervisor,{"technician_id":tid})
     req(mp+"/start",tech,{})
@@ -254,6 +255,7 @@ def main():
     for who in (a,supervisor,tech):
         dash=req("/dashboard/overview",who)
         check("Cards preventiva e vistoria",dash["active_by_kind"]["preventiva"]==1 and dash["active_by_kind"]["vistoria"]==1)
+        check("Calendário identifica preventiva e vistoria",{"preventiva","vistoria"}<={r["kind"] for r in dash["calendar"]})
     check("Cards técnico isolam outros técnicos",all(v==0 for v in req("/dashboard/overview",other)["active_by_kind"].values()))
     # No SMTP/WhatsApp network requests. Save fictional settings then clear SMTP.
     req("/communications",a,{"smtp_host":"smtp.hostinger.com","smtp_port":587,"smtp_security":"starttls","smtp_user":"hml@example.invalid","smtp_from":"hml@example.invalid","smtp_password":"credencial-ficticia","whatsapp_number":"5561000000000","whatsapp_mode":"manual"},method="PUT")

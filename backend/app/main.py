@@ -464,7 +464,7 @@ def overview(u=Depends(current)):
         records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","equipment") if role=="admin" and access(u,t)}
     def day(r,key):return r[key].astimezone(tz).date() if r.get(key) else None
     def safe_row(r):
-        return {k:r.get(k) for k in ("id","title","customer","service_address","equipment","technician","priority","status","scheduled_at")}
+        return {k:r.get(k) for k in ("id","title","customer","service_address","equipment","technician","priority","status","scheduled_at","kind")}
     active=[r for r in rows if r["status"] in ("open","assigned","in_progress")]
     agenda=sorted([r for r in active if r.get("scheduled_at")],key=lambda r:r["scheduled_at"])
     due=[r for r in agenda if r["scheduled_at"]<now]
