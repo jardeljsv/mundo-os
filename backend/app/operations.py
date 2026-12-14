@@ -90,13 +90,11 @@ def dashboard(u=Depends(current)):
 def catalogs(u=Depends(current)):
     with db() as c:
         cid=u["company_id"]
-        result={"templates":c.execute("SELECT * FROM checklist_templates WHERE company_id=%s ORDER BY kind,item",(cid,)).fetchall(),"inventory":c.execute("SELECT * FROM inventory WHERE company_id=%s ORDER BY name",(cid,)).fetchall()}
-        if not (access(u,"orders") or access(u,"finance") or access(u,"checklists")):result["templates"]=[]
+        result={"templates":[],"inventory":c.execute("SELECT * FROM inventory WHERE company_id=%s ORDER BY name",(cid,)).fetchall()}
         if not (access(u,"orders") or access(u,"finance") or access(u,"inventory")):result["inventory"]=[]
         if u["role"] not in ("admin","finance","supervisor") or (u["role"]=="finance" and not access(u,"finance")):
             for r in result["inventory"]:r.pop("price",None)
         return result
-@router.post("/operations/templates")
 def template(d:Template,u=Depends(current)):
     manager(u)
     with db() as c:
@@ -118,7 +116,7 @@ def update_product(i:int,d:Product,u=Depends(current)):
 def order_ops(i:int,u=Depends(current)):
     with db() as c:
         row=get(c,u,i)
-        templates=c.execute("""SELECT t.id,t.item,a.answer,a.note FROM checklist_templates t LEFT JOIN checklist_answers a ON a.template_id=t.id AND a.order_id=%s WHERE t.company_id=%s AND t.kind IN (%s,'Todos') ORDER BY t.id""",(i,u["company_id"],(c.execute("SELECT kind FROM equipment WHERE id=%s",(row["equipment_id"],)).fetchone() or {}).get("kind",""))).fetchall()
+        templates=[] # Histórico preservado no banco, módulo desativado na SerSeguro.
         materials=c.execute("SELECT * FROM order_materials WHERE order_id=%s",(i,)).fetchall()
         quote=c.execute("SELECT * FROM quotes WHERE order_id=%s",(i,)).fetchone() if u["role"] in ("admin","supervisor","finance") and (u["role"]!="finance" or access(u,"finance")) else None
         if u["role"] in ("technician","operator") or (u["role"]=="finance" and not access(u,"finance")):
@@ -146,7 +144,6 @@ def image(i:int,j:int,u=Depends(current)):
         get(c,u,i);r=c.execute("SELECT content FROM evidence WHERE id=%s AND order_id=%s",(j,i)).fetchone()
         if not r:raise HTTPException(404,"Imagem inexistente")
     return StreamingResponse(iter([bytes(r["content"])]),media_type="image/jpeg",headers={"Cache-Control":"no-store"})
-@router.post("/orders/{i}/checklist")
 def answer(i:int,d:Answer,u=Depends(current)):
     tech(u)
     with db() as c:
@@ -196,11 +193,9 @@ def warranty(i:int,d:Warranty,u=Depends(current)):
     with db() as c:
         row=get(c,u,i,True);state(row,"finance","billed","paid");c.execute("INSERT INTO warranties(order_id,description,expires) VALUES(%s,%s,%s)",(i,d.description,d.expires));event(c,u,i,"warranty_added")
     return {"ok":True}
-@router.get("/operations/contracts")
 def contracts(u=Depends(current)):
     manager(u)
     with db() as c:return c.execute("SELECT k.*,cu.name AS customer,s.name AS site FROM contracts k JOIN customers cu ON cu.id=k.customer_id JOIN sites s ON s.id=k.site_id WHERE k.company_id=%s ORDER BY k.id DESC",(u["company_id"],)).fetchall()
-@router.post("/operations/contracts")
 def contract(d:Contract,u=Depends(current)):
     manager(u)
     if not d.starts<=d.next_date<=d.ends:raise HTTPException(422,"Datas incompatíveis")
@@ -209,17 +204,9 @@ def contract(d:Contract,u=Depends(current)):
         v=d.model_dump();v["site_id"],_=resolve_customer_site(c,u["company_id"],d.customer_id,d.equipment_id);c.execute("INSERT INTO contracts(company_id,"+",".join(v)+") VALUES("+",".join(["%s"]*(len(v)+1))+")",(u["company_id"],*v.values()))
     return {"ok":True}
 def generate():
-    with db() as c:
-        rows=c.execute("SELECT * FROM contracts WHERE active AND next_date<=CURRENT_DATE AND next_date<=ends ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 100").fetchall()
-        for k in rows:
-            due=k["next_date"]
-            if not c.execute("SELECT 1 FROM contract_runs WHERE contract_id=%s AND due=%s",(k["id"],due)).fetchone():
-                site,address=resolve_customer_site(c,k["company_id"],k["customer_id"],k["equipment_id"])
-                r=c.execute("INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,scheduled_at,service_address) VALUES(%s,%s,%s,%s,%s,%s,'preventiva','normal',%s::date::timestamp AT TIME ZONE 'America/Sao_Paulo',%s) RETURNING id",(k["company_id"],k["customer_id"],site,k["equipment_id"],"Preventiva: "+k["name"],"Gerada automaticamente pelo contrato "+str(k["id"]),due,address)).fetchone()
-                c.execute("INSERT INTO contract_runs VALUES(%s,%s,%s)",(k["id"],due,r["id"]))
-            c.execute("UPDATE contracts SET next_date=%s WHERE id=%s",(due+timedelta(days=k["interval_days"]),k["id"]))
+    # No automatic contract-based OS generation in the SerSeguro edition.
+    return 0
 def digest(t):return hashlib.sha256(t.encode()).hexdigest()
-@router.post("/operations/portal")
 def portal_create(d:Portal,u=Depends(current)):
     manager(u)
     with db() as c:
@@ -227,7 +214,6 @@ def portal_create(d:Portal,u=Depends(current)):
         token=secrets.token_urlsafe(32)
         c.execute("INSERT INTO portal_tokens(token_hash,company_id,customer_id,expires_at) VALUES(%s,%s,%s,now()+%s*interval '1 day')",(digest(token),u["company_id"],d.customer_id,d.days))
     return {"token":token}
-@router.delete("/operations/portal/{customer_id}")
 def portal_revoke(customer_id:int,u=Depends(current)):
     manager(u)
     with db() as c:c.execute("DELETE FROM portal_tokens WHERE company_id=%s AND customer_id=%s",(u["company_id"],customer_id))
@@ -240,11 +226,9 @@ class PortalAccount(Input):
 class PortalLogin(Input):
     email:str=Field(min_length=3,max_length=254)
     password:str=Field(min_length=1,max_length=128)
-@router.get("/operations/portal/accounts")
 def portal_accounts(u=Depends(current)):
     manager(u)
     with db() as c:return c.execute("SELECT a.id,a.name,a.email,a.active,c.name AS customer FROM portal_accounts a JOIN customers c ON c.id=a.customer_id WHERE a.company_id=%s ORDER BY a.name",(u["company_id"],)).fetchall()
-@router.post("/operations/portal/accounts",status_code=201)
 def portal_account(d:PortalAccount,u=Depends(current)):
     manager(u)
     from app.main import password_hash
@@ -256,7 +240,6 @@ def portal_account(d:PortalAccount,u=Depends(current)):
             if not c.execute("SELECT id FROM customers WHERE company_id=%s AND id=%s",(u["company_id"],d.customer_id)).fetchone():raise HTTPException(404,"Cliente inexistente")
             return c.execute("INSERT INTO portal_accounts(company_id,customer_id,name,email,password_hash) VALUES(%s,%s,%s,%s,%s) RETURNING id",(u["company_id"],d.customer_id,d.name,email,password_hash(d.password))).fetchone()
     except psycopg.errors.UniqueViolation:raise HTTPException(409,"E-mail já cadastrado no portal")
-@router.post("/portal/login")
 def portal_login(d:PortalLogin):
     from app.main import verify
     email=d.email.lower();key="portal:"+email
@@ -272,13 +255,11 @@ def portal_login(d:PortalLogin):
         token=secrets.token_urlsafe(32)
         c.execute("INSERT INTO portal_tokens(token_hash,company_id,customer_id,expires_at) VALUES(%s,%s,%s,now()+interval '8 hours')",(digest(token),a["company_id"],a["customer_id"]))
     return {"token":token}
-@router.post("/portal/logout")
 def portal_logout(authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Sessão inválida")
     with db() as c:c.execute("DELETE FROM portal_tokens WHERE token_hash=%s",(digest(authorization[7:]),))
     return {"ok":True}
 
-@router.get("/portal")
 def portal(authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
     with db() as c:
@@ -327,7 +308,6 @@ def internal_attachment(i:int,j:int,u=Depends(current)):
     with db() as c:
         get(c,u,i)
         return attachment_response(c,i,j)
-@router.get("/portal/orders/{i}/attachments/{j}")
 def portal_attachment(i:int,j:int,authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
     with db() as c:
@@ -347,7 +327,6 @@ class PortalRequest(Input):
     requester_name:str=Field(min_length=2,max_length=160)
     kind:Literal["corretiva","preventiva","instalacao","vistoria"]="corretiva"
 
-@router.post("/portal/requests",status_code=201)
 def portal_request(d:PortalRequest,authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
     with db() as c:
@@ -391,7 +370,6 @@ def equipment_history(i:int,u=Depends(current)):
         where,params=scope(u)
         return c.execute("SELECT w.id,w.title,w.status,w.created_at FROM work_orders w WHERE w.company_id=%s AND w.equipment_id=%s"+where+" ORDER BY w.id DESC",(u["company_id"],i,*params)).fetchall()
 
-@router.get("/portal/orders/{i}/pdf")
 def portal_pdf(i:int,authorization:str=Header(default="")):
     if not authorization.startswith("Bearer "):raise HTTPException(401,"Link inválido")
     with db() as c:

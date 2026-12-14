@@ -55,7 +55,10 @@ def image_data(signature=False):
 def main():
     with urlopen("http://frontend/",timeout=15) as response:
         check("Frontend Nginx responde HTML",response.status==200 and b"<html" in response.read().lower())
-    health=req("/health");check("Versão 1.1.0 e banco",health["version"]=="1.1.0" and health["database"]=="ok")
+    try:
+        with urlopen("http://frontend/portal",timeout=15) as response:raise AssertionError("Portal ainda acessível pelo frontend")
+    except HTTPError as exc:check("Portal indisponível no Nginx",exc.code==404)
+    health=req("/health");check("Versão SerSeguro 1.1.0 e banco",health["version"]=="1.1.0" and health["database"]=="ok" and health.get("edition")=="serseguro")
     req("/me",expected=401)
     cid,a=create_tenant("A");cid2,b=create_tenant("B")
     check("Isolamento das empresas",req("/me",a)["company_id"]==cid and req("/me",b)["company_id"]==cid2)
@@ -128,10 +131,11 @@ def main():
     req("/records/equipment/"+str(equipment),a,asset,method="PUT")
     check("QR PNG",req(f"/operations/equipment/{equipment}/qr",a,binary=True).startswith(b"\x89PNG"))
     req(f"/operations/equipment/{equipment}/qr",b,expected=404)
-    req("/operations/templates",a,{"kind":"Câmera HML","item":"Verificar imagem"})
+    req("/operations/templates",a,{"kind":"Câmera HML","item":"Verificar imagem"},expected=404)
+    check("Módulos removidos dos perfis",all(not {"contracts","checklists","portalAdmin"}.intersection(p["modules"]) for p in req("/profiles",a)))
     req("/operations/inventory",a,{"name":"Conector HML","sku":"HML","kind":"material","price":"25.00","quantity":"10"})
     req("/operations/inventory",a,{"name":"Hora técnica HML","kind":"labor","price":"100.00","quantity":"0"})
-    cat=req("/operations/catalogs",a);pid=next(r["id"] for r in cat["inventory"] if r["kind"]=="material");template=cat["templates"][0]["id"]
+    cat=req("/operations/catalogs",a);pid=next(r["id"] for r in cat["inventory"] if r["kind"]=="material");check("Checklist fora do catálogo",not cat["templates"])
     req(f"/operations/inventory/{pid}",a,{"name":"Conector HML","sku":"HML","kind":"material","price":"25.00","quantity":"10"},method="PUT")
     req("/operations/inventory",tech,{"name":"Proibido","kind":"material","price":"1","quantity":"1"},expected=403)
     check("Técnico disponível",any(x["id"]==tid for x in req("/technicians",supervisor)))
@@ -170,12 +174,12 @@ def main():
     req(path+"/visit",tech,{"reason":"Visita improdutiva simulada"})
     req(path+"/assign",supervisor,{"technician_id":tid,"scheduled_at":order["scheduled_at"]})
     req(path+"/start",tech,{})
-    req(path+"/checklist",tech,{"template_id":template,"answer":"ok","note":"Imagem normal"})
+    req(path+"/checklist",tech,{"template_id":1,"answer":"ok","note":"Imagem normal"},expected=404)
     req(path+"/evidence",tech,{"kind":"before","caption":"Imagem sintética antes","content":image_data()})
     req(path+"/evidence",tech,{"kind":"after","caption":"Imagem sintética depois","content":image_data()})
     req(path+"/materials",tech,{"product_id":pid,"quantity":"99"},expected=422)
     req(path+"/materials",tech,{"product_id":pid,"quantity":"2"})
-    ops=req(path+"/operations",tech);check("Checklist e duas fotos",ops["templates"][0]["answer"]=="ok" and len(ops["evidence"])==2)
+    ops=req(path+"/operations",tech);check("Execução sem checklist com duas fotos",not ops["templates"] and len(ops["evidence"])==2)
     check("Valores ocultos do técnico",ops["quote"] is None and all("unit_price" not in x for x in ops["materials"]))
     req(path,supervisor,order,method="PUT",expected=409)
     eid=ops["evidence"][0]["id"]
@@ -247,39 +251,28 @@ def main():
     check("Link WhatsApp sem envio",req(path+"/message",a,{"channel":"whatsapp","message":"TESTE NÃO ENVIAR"})["url"].startswith("https://wa.me/"))
     check("Teste WhatsApp manual",req("/communications/test",a,{"channel":"whatsapp","recipient":"5561000000000"})["url"].startswith("https://wa.me/"))
     req("/communications/test",a,{"channel":"email","recipient":"hml@example.invalid"},expected=503)
-    portal_email=f"solicitante-{RUN}@example.invalid"
-    req("/operations/portal/accounts",a,{"customer_id":customer,"name":"Solicitante HML","email":portal_email,"password":PASSWORD},expected=201)
-    portal_login=req("/portal/login",body={"email":portal_email,"password":PASSWORD})["token"]
-    request={"site_id":site,"equipment_id":equipment,"title":"Solicitação HML","description":"Abertura pelo portal","requester_name":"Solicitante HML"}
-    req("/portal/requests",portal_login,{**request,"site_id":999999999},expected=422)
-    new_id=req("/portal/requests",portal_login,request,expected=201)["id"]
-    check("Solicitação aparece na fila",req(f"/orders/{new_id}",a)["request_source"]=="portal")
-    check("Tipos do catálogo no portal", "Câmera HML" in req("/portal",portal_login)["equipment_types"])
-    req("/portal/requests",portal_login,{**request,"site_id":None,"equipment_id":None,"new_site_name":"Nova unidade HML","new_site_address":"Endereço fictício"},expected=422)
-    new_site_req={**request,"site_id":None,"equipment_id":None,"equipment_type":"Câmera HML"}
-    req("/portal/requests",portal_login,{**new_site_req,"equipment_type":"Tipo inexistente"},expected=422)
-    new_site_id=req("/portal/requests",portal_login,new_site_req,expected=201)["id"]
-    check("Pedido sem ativo cadastrado",req(f"/orders/{new_site_id}",a)["requested_equipment_type"]=="Câmera HML")
-    automatic_portal=req("/portal/requests",portal_login,{**request,"site_id":None,"equipment_type":"Câmera HML"},expected=201)["id"]
-    check("Portal sem unidade usa endereço geral","Rua de teste" in req(f"/orders/{automatic_portal}",a)["service_address"])
-    check("Portal mostra endereço cadastral","Rua de teste" in req("/portal",portal_login)["customer"]["address"])
-    req("/portal/logout",portal_login,{})
-    req("/portal",portal_login,expected=401)
-    portal=req("/operations/portal",a,{"customer_id":customer,"days":1})["token"]
-    check("Portal filtra cliente",any(r["id"]==oid for r in req("/portal",portal)["orders"]))
-    check("PDF portal",req(f"/portal/orders/{oid}/pdf",portal,binary=True).startswith(b"%PDF"))
-    req("/operations/portal/"+str(customer),a,method="DELETE")
-    req("/portal",portal,expected=401)
-    today=date.today();req("/operations/contracts",a,{"customer_id":customer,"equipment_id":equipment,"name":"Contrato HML","starts":str(today),"ends":str(today+timedelta(days=365)),"monthly":"850","interval_days":30,"next_date":str(today)})
-    check("Contrato cadastrado",len(req("/operations/contracts",a))==1)
-    # Scheduler must generate exactly one due OS; don't call generator on live tenants.
-    deadline=time.monotonic()+95
-    while time.monotonic()<deadline:
-        with db() as conn:
-            runs=conn.execute("SELECT count(*) AS n FROM contract_runs r JOIN contracts k ON k.id=r.contract_id WHERE k.company_id=%s",(cid,)).fetchone()["n"]
-        if runs:break
-        time.sleep(5)
-    check("Scheduler gera preventiva única",runs==1)
+    # Disabled modules: test old access token and persisted historical records with a fictional tenant.
+    from app.main import digest
+    from app.operations import generate
+    old_token=secrets.token_urlsafe(32)
+    with db() as conn:
+        conn.execute("INSERT INTO portal_tokens(token_hash,company_id,customer_id,expires_at) VALUES(%s,%s,%s,now()+interval '1 hour')",(digest(old_token),cid,customer))
+        old_contract=conn.execute("INSERT INTO contracts(company_id,customer_id,site_id,equipment_id,name,starts,ends,monthly,interval_days,next_date) VALUES(%s,%s,%s,%s,'Contrato legado HML',CURRENT_DATE,CURRENT_DATE+365,100,30,CURRENT_DATE) RETURNING id",(cid,customer,site,equipment)).fetchone()["id"]
+        old_template=conn.execute("INSERT INTO checklist_templates(company_id,kind,item) VALUES(%s,'Câmera HML','Item legado HML') RETURNING id",(cid,)).fetchone()["id"]
+        conn.execute("INSERT INTO checklist_answers(order_id,template_id,answer,note) VALUES(%s,%s,'ok','Histórico HML')",(oid,old_template))
+    req("/portal",old_token,expected=404)
+    req("/portal/login",body={"email":"hml@example.invalid","password":PASSWORD},expected=404)
+    req("/portal/requests",old_token,{},expected=404)
+    req(f"/portal/orders/{oid}/pdf",old_token,expected=404)
+    req("/operations/portal/accounts",a,expected=404)
+    req("/operations/portal",a,{"customer_id":customer,"days":1},expected=404)
+    req("/operations/contracts",a,expected=404)
+    req("/operations/contracts",a,{},expected=404)
+    check("Checklist legado não reaparece",not req(path+"/operations",a)["templates"] and not req("/operations/catalogs",a)["templates"])
+    check("Geração automática desativada",generate()==0)
+    with db() as conn:
+        check("Contrato legado preservado sem OS automática",conn.execute("SELECT active FROM contracts WHERE id=%s",(old_contract,)).fetchone()["active"] and not conn.execute("SELECT 1 FROM contract_runs WHERE contract_id=%s",(old_contract,)).fetchone())
+        check("Checklist legado preservado",bool(conn.execute("SELECT 1 FROM checklist_answers WHERE order_id=%s AND template_id=%s",(oid,old_template)).fetchone()))
     adm_dash=req("/dashboard/overview",a)
     tech_dash=req("/dashboard/overview",tech)
     sup_dash=req("/dashboard/overview",supervisor)
@@ -348,10 +341,8 @@ def main():
     imported_me=req("/me",imported_user)
     check("Senha e perfis importados",imported_me["role"]=="operator" and "technician" in imported_me["roles"])
     check("E-mail duplicado bloqueado",req("/records/users/import",a,{"content":users_import,"confirm":True})["imported"]==0)
-    contract_import=batch_file("contracts",[["Contrato Excel "+RUN,customer,equipment,str(date.today()),str(date.today()+timedelta(days=365)),"100,50",30,str(date.today()+timedelta(days=30))]])
-    check("Contrato de outra empresa rejeitado",req("/records/contracts/import",b,{"content":contract_import,"confirm":True})["imported"]==0)
-    check("Importação Excel de contrato",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==1)
-    check("Contrato duplicado rejeitado",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==0)
+    req("/records/contracts/import/template",a,expected=404)
+    req("/records/contracts/import",a,{"content":"","confirm":True},expected=404)
     # Guided import: CSV mapping, references, rollback, duplicate handling and generated credentials.
     def guide(resource,values,**flags):
         return req(f"/records/{resource}/import/guided",a,{"rows":[{"line":i+2,"values":v} for i,v in enumerate(values)],**flags})
@@ -373,8 +364,7 @@ def main():
     check("Equipamento resolve cliente por nome",guide("equipment",[guided_eq],confirm=True)["imported"]==1)
     refs=req("/records/equipment/import/references",b)
     check("Referências não cruzam empresas",all(not refs[k] for k in ("customers","equipment")))
-    guided_contract={"name":"Contrato Guiado "+RUN,"customer_id":c["name"],"equipment_id":"Câmera 01","starts":str(date.today()),"ends":str(date.today()+timedelta(days=100)),"monthly":"99,50","interval_days":"30","next_date":str(date.today()+timedelta(days=30))}
-    check("Contrato guiado resolve vínculos",guide("contracts",[guided_contract],confirm=True)["imported"]==1)
+    req("/records/contracts/import/guided",a,{"rows":[],"confirm":True},expected=404)
     guided_email=f"guiado-{RUN}@example.invalid"
     user_input={"name":"Usuário Guiado","email":guided_email,"role":"Técnico"}
     check("Prévia não revela credenciais",not guide("users",[user_input],confirm=False)["credentials"])
@@ -420,7 +410,6 @@ def audit_only():
       ("OS atribuídas a técnico de outra empresa","SELECT count(*) n FROM work_orders w JOIN users u ON u.id=w.technician_id WHERE u.company_id<>w.company_id","Revisar isolamento de distribuição."),
       ("OS em execução sem técnico","SELECT count(*) n FROM work_orders WHERE status IN ('assigned','in_progress') AND technician_id IS NULL","Revisar atribuição e migrações."),
       ("OS aprovadas sem assinaturas registradas","SELECT count(*) n FROM work_orders WHERE status IN ('finance','billed','paid') AND (signature IS NULL OR signature='' OR technician_signature IS NULL OR technician_signature='')","Verificar registros legados e evidências de aceite."),
-      ("Contratos com próxima preventiva fora da vigência","SELECT count(*) n FROM contracts WHERE active AND (next_date<starts OR next_date>ends)","Revisar calendário de manutenção recorrente."),
       ("OS em aprovação há mais de 48h","SELECT count(*) n FROM work_orders WHERE status='review' AND finished_at<now()-interval '48 hours'","Considerar alerta de SLA e fila prioritária."),
       ("OS em atendimento com agenda vencida","SELECT count(*) n FROM work_orders WHERE status IN ('assigned','in_progress') AND scheduled_at<now()","Considerar reagendamento, alerta e controle de atrasos."),
       ("Cobranças vencidas em aberto","SELECT count(*) n FROM billing b JOIN work_orders w ON w.id=b.order_id WHERE w.status='billed' AND b.paid_at IS NULL AND b.due_date<CURRENT_DATE","Considerar rotina de cobrança e acompanhamento."),

@@ -91,7 +91,15 @@ app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=Non
 
 @app.middleware("http")
 async def prevent_api_cache(request:Request,call_next):
-    response=await call_next(request)
+    # SerSeguro does not expose these modules, even to a previous portal token or administrator.
+    path=request.url.path.rstrip("/")
+    disabled=("/api/portal","/api/operations/portal","/api/operations/contracts","/api/operations/templates","/api/records/contracts")
+    parts=path.split("/")
+    if any(path==prefix or path.startswith(prefix+"/") for prefix in disabled) or (len(parts)>=5 and parts[1:3]==["api","orders"] and parts[4]=="checklist"):
+        from fastapi.responses import JSONResponse
+        response=JSONResponse({"detail":"Recurso indisponível na edição SerSeguro"},status_code=404)
+    else:
+        response=await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"]="no-store, private"
         response.headers["Pragma"]="no-cache"
@@ -104,7 +112,7 @@ class Login(BaseModel):
 
 BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro","operator":"Operador"}
 COMMON=["orders","agenda","reports","customers","equipment","catalog"]
-MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","equipment"]}
+MODULES={"admin":COMMON+["inventory","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","equipment"]}
 Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
@@ -113,7 +121,7 @@ def available_profiles(c,cid):
     for r in rows:
         if r["id"] in overrides:
             v=overrides[r["id"]];r.update(name=v["name"],base_role=v["base_role"],modules=v["modules"],configured=True)
-        r["modules"]=[module for module in r["modules"] if module!="sites"]
+        r["modules"]=[module for module in r["modules"] if module not in ("sites","contracts","checklists","portalAdmin")]
         r["base_modules"]=MODULES
         r["available_modules"]=MODULES[r["base_role"]] if r["id"]=="admin" else [m for m in MODULES[r["base_role"]] if m not in ("users","profiles")]
     return {r["id"]:r for r in rows}
@@ -139,7 +147,7 @@ def profile_guard(u,request):
         else:required=["orders","finance"] if len(parts)<=2 or (len(parts)>2 and parts[2] in ("pdf","operations","attachments","message")) else ["orders"]
     elif first=="operations" and len(parts)>1:
         key=parts[1]
-        required={"dashboard":["agenda","orders"],"catalogs":["inventory","checklists","orders","finance"],"inventory":["inventory"],"templates":["checklists"],"contracts":["contracts"],"portal":["portalAdmin"],"equipment":["equipment"]}.get(key,[])
+        required={"dashboard":["agenda","orders"],"catalogs":["inventory","orders","finance"],"inventory":["inventory"],"equipment":["equipment"]}.get(key,[])
     if not required or not any(access(u,m) for m in required):raise HTTPException(403,"Módulo não autorizado para o perfil ativo")
 
 class ProfileDefinition(BaseModel):

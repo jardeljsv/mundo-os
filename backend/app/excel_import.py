@@ -31,7 +31,7 @@ class Batch(BaseModel):
     content:str=Field(repr=False)
     confirm:bool=False
 def permission(resource,u):
-    if resource not in FIELDS:raise HTTPException(404,"Importação indisponível")
+    if resource=="contracts" or resource not in FIELDS:raise HTTPException(404,"Importação indisponível")
     if resource=="users" and u["role"]!="admin":raise HTTPException(403,"Somente administradores podem importar usuários")
     if not access(u,resource):raise HTTPException(403,"Módulo não autorizado")
 def sheet(ws,headers,rows):

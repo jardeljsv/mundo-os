@@ -1,5 +1,5 @@
 import React,{useState,useRef} from "react";
-const names:Record<string,string>={customers:"Clientes",equipment:"Equipamentos",contracts:"Contratos",users:"Usuários"};
+const names:Record<string,string>={customers:"Clientes",equipment:"Equipamentos",users:"Usuários"};
 function download(blob:Blob,name:string){const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 export function ImportCenter({me,...props}:any){const options=Object.keys(names).filter(k=>(k!=="users"||me.role==="admin")&&(!me.modules||me.modules.includes(k)));const [resource,S]=useState(options[0]||"");return <><section className="panel"><h2>Central de importação inteligente</h2><p>Escolha o cadastro que deseja importar. Seus arquivos serão revisados antes de qualquer gravação.</p><div className="actions">{options.map(k=><button key={k} className={resource===k?"":"secondary"} onClick={()=>S(k)}>{names[k]}</button>)}</div></section>{resource&&options.includes(resource)&&<ExcelImport key={resource} resource={resource} {...props} expanded/>}</>}
 export default function ExcelImport({resource,api,token,onSaved,expanded=false}:any){
