@@ -228,7 +228,7 @@ def global_search(q:str="",u=Depends(current)):
         if access(u,"orders") or access(u,"finance"):
             for r in listing(c,u):
                 if q in ("OS #"+str(r["id"])+" "+" ".join(str(r.get(k) or "") for k in ("id","title","customer","equipment","service_address","technician","queue"))).casefold():out.append({"page":"orders" if access(u,"orders") else "finance","id":r["id"],"title":f"OS #{r['id']} · {r['title']}","subtitle":r["customer"]})
-        for table in ("customers","equipment","catalog","inventory"):
+        for table in ("customers","equipment","inventory"):
             if not access(u,table) and not (table=="inventory" and access(u,"orders") and u["role"]=="technician"):continue
             cols="id,name,sku" if table=="inventory" else "id,name"
             for r in c.execute(f"SELECT {cols} FROM {table} WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall():

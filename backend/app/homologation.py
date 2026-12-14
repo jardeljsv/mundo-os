@@ -80,7 +80,7 @@ def main():
     check("Perfil padrão editado",req("/me",tech)["profile_names"]["technician"]=="Técnico HML")
     req("/reports",tech,expected=403)
     req("/profiles/admin",a,{"name":"Administrador","base_role":"admin","modules":["reports"]},method="PUT",expected=422)
-    req("/profiles/technician",a,{"name":"Técnico","base_role":"technician","modules":["orders","agenda","reports","customers","equipment","catalog"]},method="PUT")
+    req("/profiles/technician",a,{"name":"Técnico","base_role":"technician","modules":["orders","agenda","reports","customers","equipment"]},method="PUT")
     req(f"/users/{tid}/profiles",b,{"role":"technician","roles":["technician","supervisor"]},method="PUT",expected=404)
     req(f"/users/{tid}/profiles",tech,{"role":"admin","roles":["admin"]},method="PUT",expected=403)
     req(f"/users/{tid}/profiles",a,{"role":"finance","roles":["technician"]},method="PUT",expected=422)
@@ -103,6 +103,7 @@ def main():
     req("/reports",tech)
     req("/records/customers",tech,expected=403)
     req("/orders",tech,expected=403)
+    req("/equipment/options",tech,expected=403)
     req("/users",tech,expected=403)
     req("/profiles/"+custom.split(":")[1],b,{"name":"Invasão","base_role":"supervisor","modules":["reports"]},method="PUT",expected=404)
     req("/profiles/"+custom.split(":")[1],a,{"name":"Consulta HML","base_role":"supervisor","modules":["customers"]},method="PUT")
@@ -119,10 +120,19 @@ def main():
     req("/records/sites",a,{"customer_id":customer,"name":"Portaria","address":"Rua fictícia, 10"},expected=404)
     check("Locais removidos dos perfis",all("sites" not in p["modules"] for p in req("/profiles",a)))
     check("Locais removidos dos indicadores","sites" not in req("/dashboard",a))
-    req("/records/catalog",a,{"category":"brand","name":"Fabricante HML"},expected=201)
-    req("/records/catalog",a,{"category":"service","name":"Manutenção HML"},expected=201)
-    req("/records/catalog",a,{"category":"equipment","name":"Câmera HML"},expected=201)
-    check("Tipos de catálogo padrão",any(r["name"]=="Câmera CFTV" for r in req("/records/catalog",a)))
+    req("/records/catalog",a,expected=404)
+    req("/records/catalog",a,{"category":"equipment","name":"Proibido"},expected=404)
+    # Existing auxiliary records are still usable as equipment options.
+    with db() as conn:
+        legacy_type=conn.execute("INSERT INTO catalog(company_id,category,name) VALUES(%s,'equipment','Câmera HML') RETURNING id",(cid,)).fetchone()["id"]
+        conn.execute("INSERT INTO catalog(company_id,category,name) VALUES(%s,'brand','Fabricante HML')",(cid,))
+    req("/records/catalog/"+str(legacy_type),a,{"category":"equipment","name":"Proibido"},method="PUT",expected=404)
+    options=req("/equipment/options",a)
+    check("Tipos padrão e legados disponíveis no equipamento",{"Câmera CFTV","Câmera HML","Fabricante HML"}<={r["name"] for r in options})
+    check("Opções isoladas por empresa",not any(r["name"]=="Câmera HML" for r in req("/equipment/options",b)))
+    check("Opções disponíveis ao técnico",any(r["name"]=="Câmera HML" for r in req("/equipment/options",tech)))
+    check("Cadastros auxiliares e integração fora dos perfis",all(not {"catalog","integrations"}.intersection(p["modules"]) for p in req("/profiles",a)))
+    check("Cadastros auxiliares fora da pesquisa",not any(r["page"]=="catalog" for r in req("/search?q=C%C3%A2mera",a)))
     asset={"customer_id":customer,"name":"Câmera 01","kind":"Câmera HML","brand":"Fabricante HML","model":"TESTE","serial":"HML-01","location":"Portaria"}
     req("/records/equipment",b,asset,expected=422)
     asset_created=req("/records/equipment",a,asset,expected=201)
@@ -283,34 +293,22 @@ def main():
     check("Painel financeiro com valores",fin_dash["role"]=="finance" and fin_dash["financial"] and "received_month" in fin_dash["finance"])
     check("Painel isolado por empresa",req("/dashboard/overview",b)["counts"]=={})
 
-    check("API começa desativada",not req("/integrations",a)["enabled"])
-    req("/integrations",tech,expected=403)
-    cl=req("/integrations/clients",a,{"name":"HML API","scopes":["customers:read","orders:read","orders:write"]},expected=201)
-    ip=f"/integrations/clients/{cl['id']}"
-    req(ip+"/token",b,{"days":1},expected=404)
-    it=req(ip+"/token",a,{"days":1})["token"]
-    req("/integration/v1/customers",it,expected=401)
-    req("/integrations",a,{"enabled":True},method="PUT")
-    check("Consulta externa isolada",any(r["id"]==customer for r in req("/integration/v1/customers",it)["items"]))
-    req("/integration/v1/equipment",it,expected=403)
-    req("/me",it,expected=401)
-    req("/integration/v1/orders",a,expected=401)
-    order={"customer_id":customer,"equipment_id":equipment,"title":"OS integração HML","description":"Teste de integração","kind":"corretiva","priority":"normal"}
-    req("/integration/v1/orders",it,{**order,"site_id":999999999},expected=422)
-    ext=req("/integration/v1/orders",it,order,expected=201)["id"]
-    check("OS criada pela API",req(f"/orders/{ext}",a)["request_source"]=="integration")
-    check("Histórico de integração",any(e["order_id"]==ext for e in req("/integrations",a)["events"]))
-    cfg=req("/integrations",a)
-    check("Token não exposto na listagem",all("token_hash" not in x and "token" not in x for x in cfg["clients"]))
-    it2=req(ip+"/token",a,{"days":1})["token"]
-    req("/integration/v1/orders",it,expected=401)
-    req("/integration/v1/orders",it2)
-    req("/integrations",a,{"enabled":False},method="PUT")
-    req("/integration/v1/orders",it2,expected=401)
-    req("/integrations",a,{"enabled":True},method="PUT")
-    req(ip+"/revoke",a,{})
-    req("/integration/v1/orders",it2,expected=401)
-    req("/integrations",a,{"enabled":False},method="PUT")
+    # Even previously enabled machine credentials are blocked, without deleting historical records.
+    legacy_api_token="mos_"+secrets.token_urlsafe(40)
+    with db() as conn:
+        conn.execute("INSERT INTO integration_settings(company_id,enabled) VALUES(%s,true) ON CONFLICT(company_id) DO UPDATE SET enabled=true",(cid,))
+        legacy_api_id=conn.execute("INSERT INTO integration_clients(company_id,name,scopes,token_hash,token_prefix,expires_at) VALUES(%s,'Integração legada HML',ARRAY['customers:read','orders:write'],%s,%s,now()+interval '1 hour') RETURNING id",(cid,digest(legacy_api_token),legacy_api_token[:12])).fetchone()["id"]
+    req("/integrations",a,expected=404)
+    req("/integrations",tech,expected=404)
+    req("/integrations",a,{"enabled":True},method="PUT",expected=404)
+    req("/integrations/clients",a,{},expected=404)
+    req(f"/integrations/clients/{legacy_api_id}/token",a,{"days":1},expected=404)
+    req("/integration/v1/customers",legacy_api_token,expected=404)
+    req("/integration/v1/orders",legacy_api_token,{},expected=404)
+    req("/me",legacy_api_token,expected=401)
+    check("API interna permanece disponível",any(r["id"]==oid for r in req("/orders",a)))
+    with db() as conn:
+        check("Credencial legada preservada mas bloqueada",bool(conn.execute("SELECT 1 FROM integration_clients WHERE id=%s AND token_hash=%s",(legacy_api_id,digest(legacy_api_token))).fetchone()))
     from openpyxl import load_workbook
     def batch_file(resource,entries):
         wb=load_workbook(io.BytesIO(req(f"/records/{resource}/import/template",a,binary=True)))

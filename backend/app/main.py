@@ -93,7 +93,7 @@ app = FastAPI(title="Mundo OS", version="1.1.0", lifespan=lifespan, docs_url=Non
 async def prevent_api_cache(request:Request,call_next):
     # SerSeguro does not expose these modules, even to a previous portal token or administrator.
     path=request.url.path.rstrip("/")
-    disabled=("/api/portal","/api/operations/portal","/api/operations/contracts","/api/operations/templates","/api/records/contracts")
+    disabled=("/api/portal","/api/operations/portal","/api/operations/contracts","/api/operations/templates","/api/records/contracts","/api/records/catalog","/api/integrations","/api/integration")
     parts=path.split("/")
     if any(path==prefix or path.startswith(prefix+"/") for prefix in disabled) or (len(parts)>=5 and parts[1:3]==["api","orders"] and parts[4]=="checklist"):
         from fastapi.responses import JSONResponse
@@ -111,8 +111,8 @@ class Login(BaseModel):
     password: str = Field(min_length=1,max_length=128)
 
 BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro","operator":"Operador"}
-COMMON=["orders","agenda","reports","customers","equipment","catalog"]
-MODULES={"admin":COMMON+["inventory","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","equipment"]}
+COMMON=["orders","agenda","reports","customers","equipment"]
+MODULES={"admin":COMMON+["inventory","finance","audit","users","profiles","company","communications","queues"],"supervisor":COMMON+["inventory","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","equipment"]}
 Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
@@ -121,7 +121,7 @@ def available_profiles(c,cid):
     for r in rows:
         if r["id"] in overrides:
             v=overrides[r["id"]];r.update(name=v["name"],base_role=v["base_role"],modules=v["modules"],configured=True)
-        r["modules"]=[module for module in r["modules"] if module not in ("sites","contracts","checklists","portalAdmin")]
+        r["modules"]=[module for module in r["modules"] if module not in ("sites","contracts","checklists","portalAdmin","catalog","integrations")]
         r["base_modules"]=MODULES
         r["available_modules"]=MODULES[r["base_role"]] if r["id"]=="admin" else [m for m in MODULES[r["base_role"]] if m not in ("users","profiles")]
     return {r["id"]:r for r in rows}
@@ -134,7 +134,8 @@ def profile_guard(u,request):
     if path in ("me","me/profile","logout","dashboard","dashboard/overview"):return
     first=parts[0]
     required=[]
-    if first in ("users","profiles","company","communications","integrations"):required=[first]
+    if first in ("users","profiles","company","communications"):required=[first]
+    elif path=="equipment/options":required=["equipment"]
     elif first=="records" and len(parts)>1:required=[parts[1]]
     elif first=="reports":required=["reports"]
     elif first=="audit":required=["audit"]
@@ -408,7 +409,7 @@ def seed(c,company_id):
     for name in defaults:
         c.execute("INSERT INTO catalog(company_id,category,name) VALUES(%s,'equipment',%s) ON CONFLICT DO NOTHING",(company_id,name))
 def table(resource):
-    if resource=="sites" or resource not in models:
+    if resource in ("sites","catalog") or resource not in models:
         raise HTTPException(404,"Cadastro inexistente")
     return resource
 def validated(resource,data):
@@ -498,6 +499,13 @@ def dashboard(u=Depends(current)):
     with db() as c:
         return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","equipment") if access(u,t)}
 
+@app.get("/api/equipment/options")
+def equipment_options(u=Depends(current)):
+    if not access(u,"equipment"):raise HTTPException(403,"Acesso restrito")
+    with db() as c:
+        seed(c,u["company_id"])
+        return c.execute("SELECT id,category,name FROM catalog WHERE company_id=%s AND category IN ('equipment','brand') ORDER BY category,name",(u["company_id"],)).fetchall()
+
 @app.get("/api/records/{resource}")
 def records(resource:str,u=Depends(current)):
     t=table(resource)
@@ -536,9 +544,6 @@ app.include_router(communications_router)
 
 from app.operations import router as operations_router
 app.include_router(operations_router)
-
-from app.integrations import router as integrations_router
-app.include_router(integrations_router)
 
 from app.excel_import import router as excel_import_router
 app.include_router(excel_import_router)
