@@ -42,7 +42,7 @@ class Order(Input):
     customer_id:int=Field(gt=0)
     site_id:int|None=Field(default=None,gt=0)
     equipment_id:int|None=None
-    title:str=Field(min_length=1,max_length=160)
+    title:str|None=Field(default=None,max_length=160)
     description:str=Field(min_length=1,max_length=4000)
     kind:Literal["preventiva","corretiva","instalacao","vistoria"]
     priority:Literal["baixa","normal","alta","urgente"]
@@ -140,8 +140,14 @@ def resolve_customer_site(c,cid,customer_id,equipment_id=None):
         site=c.execute("INSERT INTO sites(company_id,customer_id,name,address) VALUES(%s,%s,'Endereço cadastral',%s) RETURNING id",(cid,customer_id,address)).fetchone()
     return site["id"],address
 
+def order_summary(description:str)->str:
+    summary=" ".join(description.split())
+    return summary if len(summary)<=160 else summary[:159].rstrip()+"…"
+
 def order_values(c,u,d):
     v=d.model_dump()
+    # SerSeguro does not require a title; retain the internal column for compatibility.
+    v["title"]=d.title or order_summary(d.description)
     cid=u["company_id"]
     if d.site_id is None:
         v["site_id"],v["service_address"]=resolve_customer_site(c,cid,d.customer_id,d.equipment_id)
@@ -215,6 +221,8 @@ def edit_order(i:int,d:Order,u=Depends(current)):
         validate_queue(c,u,d.queue_id)
         if row.get("technician_id") and d.queue_id and not c.execute("SELECT 1 FROM queue_technicians WHERE queue_id=%s AND user_id=%s",(d.queue_id,row["technician_id"])).fetchone():raise HTTPException(422,"Técnico atual não pertence à nova fila")
         v=order_values(c,u,d)
+        if not d.title and row["description"]==d.description:
+            v["title"]=row["title"]
         c.execute("UPDATE work_orders SET "+",".join(k+"=%s" for k in v)+" WHERE id=%s",(*v.values(),i))
         event(c,u,i,"edited")
     return {"ok":True}
@@ -364,7 +372,7 @@ def report_data(c,u,start=None,end=None,status=None,technician=None,customer=Non
 def reports(start:date|None=None,end:date|None=None,status:str|None=None,technician:str|None=None,customer:str|None=None,u=Depends(current)):
     with db() as c:return report_data(c,u,start,end,status,technician,customer)
 def report_columns(money):
-    cols=[("id","OS"),("title","Título"),("customer","Cliente"),("service_address","Endereço"),("status","Status"),("technician","Técnico"),("priority","Prioridade"),("kind","Tipo"),("created_at","Abertura"),("scheduled_at","Agendamento")]
+    cols=[("id","OS"),("title","Resumo"),("customer","Cliente"),("service_address","Endereço"),("status","Status"),("technician","Técnico"),("priority","Prioridade"),("kind","Tipo"),("created_at","Abertura"),("scheduled_at","Agendamento")]
     if money:cols += [("amount","Valor bruto"),("discount","Desconto"),("due_date","Vencimento"),("paid_at","Recebimento")]
     return cols
 def report_value(r,k):
@@ -409,7 +417,7 @@ def report_pdf(start:date|None=None,end:date|None=None,status:str|None=None,tech
         story.append(p("A receber: "+brl(d["receivable"])+"  |  Recebido: "+brl(d["received"])+"  |  Vencido: "+brl(d["overdue"])))
     story += [Spacer(1,12),table([["Aberta","Distribuída","Em atendimento","Em aprovação","No financeiro","A receber","Recebida"],[str(d["counts"].get(k,0)) for k in REPORT_STATUS]],[108]*7),Spacer(1,14),p("Detalhamento","Heading2")]
     keys=["id","created_at","title","customer","technician","status"]
-    rows=[["OS","Abertura","Título","Cliente","Técnico","Status"]]+[[p(report_value(r,k)) for k in keys] for r in d["rows"]]
+    rows=[["OS","Abertura","Resumo","Cliente","Técnico","Status"]]+[[p(report_value(r,k)) for k in keys] for r in d["rows"]]
     if not d["rows"]:story.append(p("Nenhuma OS encontrada para os filtros selecionados."))
     else:story.append(table(rows,[40,105,225,150,110,140]))
     def footer(canvas,doc):

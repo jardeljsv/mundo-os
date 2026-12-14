@@ -379,13 +379,22 @@ def main():
     fast=req("/orders/customer",operator,quick,expected=201)
     check("Cadastro rápido aparece na base geral",any(r["id"]==fast["id"] for r in req("/records/customers",a)))
     check("Cadastro rápido isolado",not any(r["id"]==fast["id"] for r in req("/records/customers",b)))
-    simple={"customer_id":fast["id"],"title":"OS sem local HML","description":"Cadastro rápido e endereço automático","kind":"corretiva","priority":"normal"}
+    simple={"customer_id":fast["id"],"description":"Cadastro rápido e endereço automático","kind":"corretiva","priority":"normal"}
     req("/orders",b,simple,expected=422)
     req("/orders",operator,{**simple,"equipment_id":equipment},expected=422)
+    req("/orders",operator,{**simple,"description":" "},expected=422)
     fast_order=req("/orders",operator,simple,expected=201)["id"]
     detail_fast=req(f"/orders/{fast_order}",a)
     check("Endereço cadastral automático",detail_fast["customer_id"]==fast["id"] and "Rua de homologação, 42" in detail_fast["service_address"] and detail_fast["site_id"]>0)
-    req(f"/orders/{fast_order}",a,{**simple,"title":"OS sem local editada HML"},method="PUT")
+    check("OS sem título gera resumo automático",detail_fast["title"]==simple["description"])
+    updated_description="Descrição editada sem título HML"
+    req(f"/orders/{fast_order}",a,{**simple,"description":updated_description},method="PUT")
+    updated=req(f"/orders/{fast_order}",a)
+    check("Edição sem título atualiza resumo",updated["title"]==updated_description and updated["description"]==updated_description)
+    long_description="Manutenção "+("equipamento " * 30).strip()
+    long_order=req("/orders",operator,{**simple,"description":long_description,"title":""},expected=201)["id"]
+    long_detail=req(f"/orders/{long_order}",a)
+    check("Resumo limitado e descrição integral preservada",len(long_detail["title"])<=160 and long_detail["description"]==long_description)
     check("Edição sem local preserva endereço",req(f"/orders/{fast_order}",a)["service_address"]==detail_fast["service_address"])
     auto_equipment=req("/orders",operator,{**simple,"customer_id":customer,"equipment_id":equipment},expected=201)["id"]
     check("Ativo mantém vínculo interno ao local",req(f"/orders/{auto_equipment}",a)["site_id"]==site)
