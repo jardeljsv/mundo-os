@@ -149,7 +149,7 @@ def order_values(c,u,d):
         # Legacy callers can still supply the local explicitly, with the original validation.
         if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
         if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
-        v["service_address"]=None
+        v["service_address"]=customer_address(c.execute("SELECT * FROM customers WHERE company_id=%s AND id=%s",(cid,d.customer_id)).fetchone())
     return v
 
 @router.post("/orders/customer",status_code=201)
@@ -227,8 +227,8 @@ def global_search(q:str="",u=Depends(current)):
     with db() as c:
         if access(u,"orders") or access(u,"finance"):
             for r in listing(c,u):
-                if q in ("OS #"+str(r["id"])+" "+" ".join(str(r.get(k) or "") for k in ("id","title","customer","equipment","site","technician","queue"))).casefold():out.append({"page":"orders" if access(u,"orders") else "finance","id":r["id"],"title":f"OS #{r['id']} · {r['title']}","subtitle":r["customer"]})
-        for table in ("customers","sites","equipment","catalog","inventory"):
+                if q in ("OS #"+str(r["id"])+" "+" ".join(str(r.get(k) or "") for k in ("id","title","customer","equipment","service_address","technician","queue"))).casefold():out.append({"page":"orders" if access(u,"orders") else "finance","id":r["id"],"title":f"OS #{r['id']} · {r['title']}","subtitle":r["customer"]})
+        for table in ("customers","equipment","catalog","inventory"):
             if not access(u,table) and not (table=="inventory" and access(u,"orders") and u["role"]=="technician"):continue
             cols="id,name,sku" if table=="inventory" else "id,name"
             for r in c.execute(f"SELECT {cols} FROM {table} WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall():
@@ -364,7 +364,7 @@ def report_data(c,u,start=None,end=None,status=None,technician=None,customer=Non
 def reports(start:date|None=None,end:date|None=None,status:str|None=None,technician:str|None=None,customer:str|None=None,u=Depends(current)):
     with db() as c:return report_data(c,u,start,end,status,technician,customer)
 def report_columns(money):
-    cols=[("id","OS"),("title","Título"),("customer","Cliente"),("site","Local"),("status","Status"),("technician","Técnico"),("priority","Prioridade"),("kind","Tipo"),("created_at","Abertura"),("scheduled_at","Agendamento")]
+    cols=[("id","OS"),("title","Título"),("customer","Cliente"),("service_address","Endereço"),("status","Status"),("technician","Técnico"),("priority","Prioridade"),("kind","Tipo"),("created_at","Abertura"),("scheduled_at","Agendamento")]
     if money:cols += [("amount","Valor bruto"),("discount","Desconto"),("due_date","Vencimento"),("paid_at","Recebimento")]
     return cols
 def report_value(r,k):

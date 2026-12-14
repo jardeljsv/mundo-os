@@ -13,7 +13,7 @@ def migrate(c):
 def norm(v):return re.sub(r"[^a-z0-9]+","",unicodedata.normalize("NFKD",str(v or "")).encode("ascii","ignore").decode().lower())
 def headers_for(resource):
     result=[(k,v) for k,v in FIELDS[resource] if k!="password"]
-    if resource=="equipment":result.insert(0,("customer_ref","Cliente (nome ou CPF/CNPJ)"))
+    if resource in ("equipment","contracts"):result=[(k,"Cliente (ID, nome ou CPF/CNPJ)" if k=="customer_id" else v) for k,v in result]
     return result
 ALIASES={"name":["nome","empresa","razao social","identificacao","equipamento","contrato","usuario"],"kind":["tipo","tipo pessoa","pf pj","categoria","tipo equipamento"],"document":["documento","cpf","cnpj","cpf cnpj"],"email":["email","e mail","correio"],"phone":["telefone","celular","whatsapp","fone"],"street":["endereco","rua","logradouro"],"postal_code":["cep"],"state":["uf","estado"],"site_id":["local","unidade","id local","local atendimento"],"customer_id":["cliente","id cliente","cnpj cliente","cpf cliente"],"customer_ref":["cliente","empresa","cnpj cliente","cpf cliente"],"equipment_id":["equipamento","id equipamento","serial","numero de serie"],"role":["perfil","funcao","perfil padrao"],"roles":["perfis","perfis adicionais"],"monthly":["valor","mensalidade","valor mensal"],"starts":["inicio","data inicio","vigencia inicio"],"ends":["fim","data fim","vigencia fim"],"next_date":["proxima preventiva","proxima manutencao"],"interval_days":["periodicidade","intervalo","dias"],"serial":["serie","serial","numero serie"],"brand":["marca","fabricante"],"location":["local instalacao"],"trade_name":["fantasia"]}
 class Inspect(BaseModel):
@@ -84,7 +84,7 @@ def resolve(v,rows,label,extra=()):
     if len(matches)!=1:raise ValueError(label+": "+("ambíguo; escolha um ID" if matches else "não localizado"))
     return matches[0]["id"]
 def references(c,cid):
-    return {"customers":c.execute("SELECT id,name,document FROM customers WHERE company_id=%s",(cid,)).fetchall(),"sites":c.execute("SELECT id,name,customer_id FROM sites WHERE company_id=%s",(cid,)).fetchall(),"equipment":c.execute("SELECT id,name,site_id,serial FROM equipment WHERE company_id=%s",(cid,)).fetchall(),"types":sorted(set(defaults)|{r["name"] for r in c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment'",(cid,)).fetchall()})}
+    return {"customers":c.execute("SELECT id,name,document FROM customers WHERE company_id=%s",(cid,)).fetchall(),"equipment":c.execute("SELECT e.id,e.name,s.customer_id,e.serial FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s",(cid,)).fetchall(),"types":sorted(set(defaults)|{r["name"] for r in c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment'",(cid,)).fetchall()})}
 @router.get("/{resource}/import/references")
 def reference_list(resource:str,u=Depends(operational)):
     permission(resource,u)
@@ -113,14 +113,11 @@ def guided(resource:str,batch:GuidedBatch,u=Depends(operational)):
         try:
             if any(len(v)>4000 for v in values.values()):raise ValueError("Campo acima do limite")
             if resource in ("equipment","contracts"):
-                customer=resolve(values.get("customer_id") or values.get("customer_ref"),refs["customers"],"Cliente",("document",))
-                sites=[r for r in refs["sites"] if not customer or r["customer_id"]==customer]
-                site=resolve(values.get("site_id"),sites,"Local")
-                values["site_id"]=str(site or "")
+                customer=resolve(values.get("customer_id"),refs["customers"],"Cliente",("document",))
+                if not customer:raise ValueError("Cliente obrigatório")
+                values["customer_id"]=str(customer)
                 if resource=="contracts":
-                    if not customer:raise ValueError("Cliente obrigatório")
-                    values["customer_id"]=str(customer)
-                    values["equipment_id"]=str(resolve(values.get("equipment_id"),[r for r in refs["equipment"] if r["site_id"]==site],"Equipamento",("serial",)) or "")
+                    values["equipment_id"]=str(resolve(values.get("equipment_id"),[r for r in refs["equipment"] if r["customer_id"]==customer],"Equipamento",("serial",)) or "")
                 else:
                     matches=[v for v in refs["types"] if norm(v)==norm(values.get("kind"))]
                     if len(matches)==1:values["kind"]=matches[0]

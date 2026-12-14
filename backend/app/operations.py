@@ -59,7 +59,7 @@ class Decision(Input):
     customer_name:str=Field(min_length=2,max_length=160)
 class Contract(Input):
     customer_id:int
-    site_id:int
+    site_id:int|None=Field(default=None,gt=0)
     equipment_id:int|None=None
     name:str=Field(min_length=1,max_length=160)
     starts:date
@@ -205,9 +205,8 @@ def contract(d:Contract,u=Depends(current)):
     manager(u)
     if not d.starts<=d.next_date<=d.ends:raise HTTPException(422,"Datas incompatíveis")
     with db() as c:
-        if not c.execute("SELECT id FROM sites WHERE id=%s AND customer_id=%s AND company_id=%s",(d.site_id,d.customer_id,u["company_id"])).fetchone():raise HTTPException(422,"Local inválido")
-        if d.equipment_id and not c.execute("SELECT id FROM equipment WHERE id=%s AND site_id=%s AND company_id=%s",(d.equipment_id,d.site_id,u["company_id"])).fetchone():raise HTTPException(422,"Equipamento inválido")
-        v=d.model_dump();c.execute("INSERT INTO contracts(company_id,"+",".join(v)+") VALUES("+",".join(["%s"]*(len(v)+1))+")",(u["company_id"],*v.values()))
+        if d.site_id is not None and not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(u["company_id"],d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Vínculo inválido")
+        v=d.model_dump();v["site_id"],_=resolve_customer_site(c,u["company_id"],d.customer_id,d.equipment_id);c.execute("INSERT INTO contracts(company_id,"+",".join(v)+") VALUES("+",".join(["%s"]*(len(v)+1))+")",(u["company_id"],*v.values()))
     return {"ok":True}
 def generate():
     with db() as c:
@@ -215,7 +214,8 @@ def generate():
         for k in rows:
             due=k["next_date"]
             if not c.execute("SELECT 1 FROM contract_runs WHERE contract_id=%s AND due=%s",(k["id"],due)).fetchone():
-                r=c.execute("INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,scheduled_at) VALUES(%s,%s,%s,%s,%s,%s,'preventiva','normal',%s::date::timestamp AT TIME ZONE 'America/Sao_Paulo') RETURNING id",(k["company_id"],k["customer_id"],k["site_id"],k["equipment_id"],"Preventiva: "+k["name"],"Gerada automaticamente pelo contrato "+str(k["id"]),due)).fetchone()
+                site,address=resolve_customer_site(c,k["company_id"],k["customer_id"],k["equipment_id"])
+                r=c.execute("INSERT INTO work_orders(company_id,customer_id,site_id,equipment_id,title,description,kind,priority,scheduled_at,service_address) VALUES(%s,%s,%s,%s,%s,%s,'preventiva','normal',%s::date::timestamp AT TIME ZONE 'America/Sao_Paulo',%s) RETURNING id",(k["company_id"],k["customer_id"],site,k["equipment_id"],"Preventiva: "+k["name"],"Gerada automaticamente pelo contrato "+str(k["id"]),due,address)).fetchone()
                 c.execute("INSERT INTO contract_runs VALUES(%s,%s,%s)",(k["id"],due,r["id"]))
             c.execute("UPDATE contracts SET next_date=%s WHERE id=%s",(due+timedelta(days=k["interval_days"]),k["id"]))
 def digest(t):return hashlib.sha256(t.encode()).hexdigest()
@@ -289,7 +289,7 @@ def portal(authorization:str=Header(default="")):
         seed(c,p["company_id"])
         types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(p["company_id"],)).fetchall()
         customer=c.execute("SELECT * FROM customers WHERE company_id=%s AND id=%s",args).fetchone()
-        return {"equipment_types":[r["name"] for r in types],"customer":{"name":customer["name"],"address":customer_address(customer)},"orders":c.execute("SELECT id,title,status,scheduled_at,(SELECT COALESCE(json_agg(json_build_object('id',a.id,'name',a.name,'size',octet_length(a.content)) ORDER BY a.id),'[]') FROM request_attachments a WHERE a.order_id=work_orders.id) AS attachments,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"sites":c.execute("SELECT id,name,address FROM sites WHERE company_id=%s AND customer_id=%s ORDER BY name",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
+        return {"equipment_types":[r["name"] for r in types],"customer":{"name":customer["name"],"address":customer_address(customer)},"orders":c.execute("SELECT id,title,status,scheduled_at,(SELECT COALESCE(json_agg(json_build_object('id',a.id,'name',a.name,'size',octet_length(a.content)) ORDER BY a.id),'[]') FROM request_attachments a WHERE a.order_id=work_orders.id) AS attachments,CASE WHEN status IN ('finance','billed','paid') THEN solution ELSE NULL END AS solution FROM work_orders WHERE company_id=%s AND customer_id=%s ORDER BY id DESC",args).fetchall(),"equipment":c.execute("SELECT e.id,e.name,e.kind,e.model,e.site_id FROM equipment e JOIN sites s ON s.id=e.site_id WHERE e.company_id=%s AND s.customer_id=%s ORDER BY e.name",args).fetchall()}
 class RequestAttachment(Input):
     name:str=Field(min_length=1,max_length=180)
     content:str=Field(max_length=2800000)
@@ -359,13 +359,9 @@ def portal_request(d:PortalRequest,authorization:str=Header(default="")):
         if count>=10:raise HTTPException(429,"Limite diário de solicitações atingido")
         from app.main import seed
         seed(c,cid)
-        site_id=d.site_id;service_address=None
-        if site_id is None and not d.new_site_name and not d.new_site_address:
-            site_id,service_address=resolve_customer_site(c,cid,customer,d.equipment_id)
-        elif site_id is None:
-            if not d.new_site_name or not d.new_site_address or d.equipment_id is not None:raise HTTPException(422,"Informe o novo local e seu endereço")
-            site_id=c.execute("INSERT INTO sites(company_id,customer_id,name,address) VALUES(%s,%s,%s,%s) RETURNING id",(cid,customer,d.new_site_name,d.new_site_address)).fetchone()["id"]
-        elif not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,site_id)).fetchone():raise HTTPException(422,"Local inválido")
+        if d.new_site_name or d.new_site_address:raise HTTPException(422,"O endereço deve ser atualizado no cadastro do cliente")
+        if d.site_id is not None and not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,customer,d.site_id)).fetchone():raise HTTPException(422,"Vínculo inválido")
+        site_id,service_address=resolve_customer_site(c,cid,customer,d.equipment_id)
         equipment_type=d.equipment_type
         if d.equipment_id is not None:
             asset=c.execute("SELECT kind FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,site_id,d.equipment_id)).fetchone()

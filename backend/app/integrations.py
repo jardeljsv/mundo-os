@@ -4,9 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel, Field, ConfigDict
 from typing import Literal
 from app.main import db,admin,digest
-from app.workflow import Order
+from app.workflow import Order,order_values,validate_queue
 router=APIRouter(prefix="/api")
-SCOPES={"customers:read","sites:read","equipment:read","orders:read","orders:write","catalog:read"}
+SCOPES={"customers:read","equipment:read","orders:read","orders:write","catalog:read"}
 def migrate(c):
     c.execute("""
     CREATE TABLE IF NOT EXISTS integration_settings(company_id bigint PRIMARY KEY REFERENCES companies(id),enabled boolean NOT NULL DEFAULT false);
@@ -33,6 +33,7 @@ def settings(u=Depends(admin)):
         row=c.execute("SELECT enabled FROM integration_settings WHERE company_id=%s",(u["company_id"],)).fetchone()
         clients=c.execute("SELECT "+PUBLIC+" FROM integration_clients WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
         events=c.execute("SELECT e.action,e.order_id,e.created_at,cl.name AS client FROM integration_events e JOIN integration_clients cl ON cl.id=e.client_id WHERE e.company_id=%s ORDER BY e.id DESC LIMIT 100",(u["company_id"],)).fetchall()
+        for client in clients:client["scopes"]=[scope for scope in client["scopes"] if scope in SCOPES]
         return {"enabled":bool(row and row["enabled"]),"clients":clients,"scopes":sorted(SCOPES),"events":events}
 @router.put("/integrations")
 def activate(d:Settings,u=Depends(admin)):
@@ -77,21 +78,23 @@ def authenticate(c,authorization,scope):
 def log(c,u,action,order_id=None):
     c.execute("INSERT INTO integration_events(company_id,client_id,action,order_id) VALUES(%s,%s,%s,%s)",(u["company_id"],u["id"],action,order_id))
 @router.get("/integration/v1/{resource}")
-def list_resource(resource:Literal["customers","sites","equipment","catalog","orders"],limit:int=100,offset:int=0,authorization:str=Header(default="")):
+def list_resource(resource:Literal["customers","equipment","catalog","orders"],limit:int=100,offset:int=0,authorization:str=Header(default="")):
     if not 1<=limit<=200 or offset<0:raise HTTPException(422,"Paginação inválida")
-    columns={"customers":"id,name,kind,document,email,phone","sites":"id,customer_id,name,address","equipment":"id,site_id,name,kind,brand,model,serial,location","catalog":"id,category,name","orders":"id,customer_id,site_id,equipment_id,technician_id,title,description,kind,priority,status,scheduled_at,created_at,approved_at"}
+    columns={"customers":"id,name,kind,document,email,phone","sites":"id,customer_id,name,address","equipment":"id,site_id,name,kind,brand,model,serial,location","catalog":"id,category,name","orders":"id,customer_id,equipment_id,technician_id,title,description,kind,priority,status,scheduled_at,created_at,approved_at,service_address"}
     table="work_orders" if resource=="orders" else resource
     with db() as c:
         u=authenticate(c,authorization,resource+":read")
+        if resource=="equipment":
+            rows=c.execute("SELECT e.id,s.customer_id,e.name,e.kind,e.brand,e.model,e.serial,e.location FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s ORDER BY e.id LIMIT %s OFFSET %s",(u["company_id"],limit,offset)).fetchall()
+            return {"items":rows,"limit":limit,"offset":offset}
         rows=c.execute(f"SELECT {columns[resource]} FROM {table} WHERE company_id=%s ORDER BY id LIMIT %s OFFSET %s",(u["company_id"],limit,offset)).fetchall()
         return {"items":rows,"limit":limit,"offset":offset}
 @router.post("/integration/v1/orders",status_code=201)
 def create_order(d:Order,authorization:str=Header(default="")):
     with db() as c:
         u=authenticate(c,authorization,"orders:write");cid=u["company_id"]
-        if not c.execute("SELECT id FROM sites WHERE company_id=%s AND customer_id=%s AND id=%s",(cid,d.customer_id,d.site_id)).fetchone():raise HTTPException(422,"Local incompatível")
-        if d.equipment_id is not None and not c.execute("SELECT id FROM equipment WHERE company_id=%s AND site_id=%s AND id=%s",(cid,d.site_id,d.equipment_id)).fetchone():raise HTTPException(422,"Equipamento incompatível")
-        v=d.model_dump();cols=",".join(v);p=",".join(["%s"]*(len(v)+1))
+        validate_queue(c,u,d.queue_id)
+        v=order_values(c,u,d);cols=",".join(v);p=",".join(["%s"]*(len(v)+1))
         r=c.execute(f"INSERT INTO work_orders(company_id,{cols},request_source) VALUES({p},'integration') RETURNING id,status",(cid,*v.values())).fetchone()
         log(c,u,"order_created",r["id"])
         return r

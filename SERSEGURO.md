@@ -5,7 +5,8 @@ Esta branch deriva da versão Full (main, commit 601ce2cdeba910f84ccbae69bf01915
 - Operador entra em Ordens de serviço, sem Visão geral. As APIs de Visão geral retornam 403; Agenda permanece disponível.
 - A abertura interna permite cadastrar cliente na base geral, sem sair da esteira. A gravação do cliente ocorre imediatamente, mesmo se a OS for posteriormente cancelada.
 - A abertura e edição da OS e a abertura no portal não exigem seleção de unidade. A OS registra uma cópia do endereço cadastral do cliente. Equipamentos continuam associados aos seus locais internos, garantindo integridade; se não existir local, cria-se um registro interno automaticamente.
-- Cadastros gerais, contratos, importações, equipamentos, integrações que especificam local e OS históricas mantêm seus vínculos. O endereço histórico das OS anteriores não é reescrito.
+- Módulo Locais de atendimento removido do menu, permissões, pesquisa, indicadores e API de cadastro. Equipamentos e contratos selecionam diretamente o cliente. A importação utiliza ID do cliente (ou nome/CPF/CNPJ no assistente). Baixe novos modelos XLSX; planilhas antigas com coluna de local não são compatíveis com o modelo estrito.
+- Os vínculos internos antigos não são excluídos. As OS históricas não são reescritas; novas OS, inclusive preventivas do scheduler, registram o endereço cadastral. A API de integração não lista locais e permite abrir OS apenas com `customer_id` e outros dados da solicitação.
 - Se não houver endereço cadastral, a OS informa essa ausência; completar o cadastro geral antes da visita é recomendado.
 
 ## Atualização

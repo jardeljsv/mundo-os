@@ -13,17 +13,18 @@ from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 from app.main import db, operational, access, models, defaults, NewUser, available_profiles, password_hash
 from app.operations import Contract
+from app.workflow import resolve_customer_site
 
 router=APIRouter(prefix="/api/records")
 MAX_BYTES=2*1024*1024
 MAX_ROWS=1000
 FIELDS={
  "customers":[("name","Nome / razão social"),("kind","Tipo de pessoa (PF/PJ)"),("document","CPF / CNPJ"),("trade_name","Nome fantasia"),("email","E-mail"),("phone","Telefone / WhatsApp"),("contact_name","Responsável"),("alternate_phone","Telefone alternativo"),("billing_email","E-mail financeiro"),("state_registration","Inscrição estadual"),("municipal_registration","Inscrição municipal"),("postal_code","CEP"),("street","Logradouro"),("street_number","Número"),("complement","Complemento"),("district","Bairro"),("city","Cidade"),("state","UF"),("notes","Observações")],
- "equipment":[("site_id","ID do local"),("name","Identificação do equipamento"),("kind","Tipo de equipamento"),("brand","Fabricante"),("model","Modelo"),("serial","Número de série"),("location","Local de instalação")],
- "contracts":[("name","Nome do contrato"),("customer_id","ID do cliente"),("site_id","ID do local"),("equipment_id","ID do equipamento (opcional)"),("starts","Início"),("ends","Fim"),("monthly","Mensalidade"),("interval_days","Periodicidade (dias)"),("next_date","Próxima preventiva")],
+ "equipment":[("customer_id","ID do cliente"),("name","Identificação do equipamento"),("kind","Tipo de equipamento"),("brand","Fabricante"),("model","Modelo"),("serial","Número de série"),("location","Posição do equipamento")],
+ "contracts":[("name","Nome do contrato"),("customer_id","ID do cliente"),("equipment_id","ID do equipamento (opcional)"),("starts","Início"),("ends","Fim"),("monthly","Mensalidade"),("interval_days","Periodicidade (dias)"),("next_date","Próxima preventiva")],
  "users":[("name","Nome"),("email","E-mail"),("password","Senha inicial"),("role","ID do perfil padrão"),("roles","IDs dos perfis adicionais (separados por ;)")]
 }
-REQUIRED={"customers":{"name","kind"},"equipment":{"site_id","name","kind"},"contracts":{"name","customer_id","site_id","starts","ends","monthly","interval_days","next_date"},"users":{"name","email","password","role"}}
+REQUIRED={"customers":{"name","kind"},"equipment":{"customer_id","name","kind"},"contracts":{"name","customer_id","starts","ends","monthly","interval_days","next_date"},"users":{"name","email","password","role"}}
 IMPORT_MODELS={**models,"contracts":Contract,"users":NewUser}
 def max_rows(resource):return 100 if resource=="users" else MAX_ROWS
 class Batch(BaseModel):
@@ -57,22 +58,20 @@ def template(resource:str,u=Depends(operational)):
     lines=["Preencha apenas a aba Importação; preserve os títulos das colunas.",f"Uma linha por registro. Limite: {max_rows(resource)} linhas e arquivo de 2 MB.","Não use fórmulas, células mescladas ou macros.","Documento, telefone, CEP e número de série devem ser texto para preservar zeros.","Campos obrigatórios: "+", ".join(label for k,label in FIELDS[resource] if k in REQUIRED[resource]),"A validação não grava registros; confirme a importação somente após revisar.","Duplicados são rejeitados; registros existentes não são atualizados."]
     if resource=="customers":lines.append("Tipo de pessoa: PF (física) ou PJ (jurídica). UF: duas letras.")
     elif resource=="equipment":
-        lines.append("Use o ID do local e o tipo exatamente como nas abas de referência. Cadastre os locais antes de importar.")
+        lines.append("Use o ID do cliente e o tipo exatamente como nas abas de referência. O endereço vem do cadastro do cliente.")
         with db() as c:
-            sites=c.execute("SELECT s.id,cu.name AS customer,s.name,s.address FROM sites s JOIN customers cu ON cu.id=s.customer_id AND cu.company_id=s.company_id WHERE s.company_id=%s ORDER BY cu.name,s.name",(u["company_id"],)).fetchall()
+            customers=c.execute("SELECT id,name,document FROM customers WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
             types=c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment' ORDER BY name",(u["company_id"],)).fetchall()
-        sheet(wb.create_sheet("Locais cadastrados"),["ID do local","Cliente","Local","Endereço"],[(r["id"],r["customer"],r["name"],r["address"]) for r in sites])
+        sheet(wb.create_sheet("Clientes"),["ID","Nome","CPF/CNPJ"],[(r["id"],r["name"],r["document"]) for r in customers])
         sheet(wb.create_sheet("Tipos de equipamento"),["Tipo"],[(x,) for x in sorted(set(defaults)|{r["name"] for r in types})])
     elif resource=="contracts":
         lines.append("Use os IDs das abas de referência. Datas DD/MM/AAAA ou AAAA-MM-DD; a próxima preventiva deve estar dentro da vigência.")
         lines.append("Mensalidade: número sem R$ (ex. 1500,50). Periodicidade: de 1 a 366 dias. Datas já vencidas podem gerar OS preventiva automaticamente.")
         with db() as c:
             customers=c.execute("SELECT id,name FROM customers WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
-            sites=c.execute("SELECT id,customer_id,name FROM sites WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
-            equipment=c.execute("SELECT id,site_id,name FROM equipment WHERE company_id=%s ORDER BY name",(u["company_id"],)).fetchall()
+            equipment=c.execute("SELECT e.id,s.customer_id,e.name FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s ORDER BY e.name",(u["company_id"],)).fetchall()
         sheet(wb.create_sheet("Clientes"),["ID","Nome"],[(r["id"],r["name"]) for r in customers])
-        sheet(wb.create_sheet("Locais"),["ID","ID cliente","Nome"],[(r["id"],r["customer_id"],r["name"]) for r in sites])
-        sheet(wb.create_sheet("Equipamentos"),["ID","ID local","Nome"],[(r["id"],r["site_id"],r["name"]) for r in equipment])
+        sheet(wb.create_sheet("Equipamentos"),["ID","ID cliente","Nome"],[(r["id"],r["customer_id"],r["name"]) for r in equipment])
     elif resource=="users":
         lines.extend(["Use o ID exato do perfil padrão; perfis adicionais opcionais separados por ponto e vírgula.","No assistente inteligente, deixe a coluna de senha vazia: as credenciais serão geradas na confirmação. Apenas a API de importação legada exige senha inicial.","Contas existentes não são alteradas. Revise cuidadosamente perfis administrativos."])
         with db() as c:profiles=available_profiles(c,u["company_id"])
@@ -157,8 +156,8 @@ def keys(resource,r):
         doc=doc_key(r.get("document"))
         return [("documento",doc)] if doc else [("nome",norm(r["name"]),r["kind"])]
     if resource=="users":return [("e-mail",norm(r["email"]))]
-    if resource=="contracts":return [("contrato",r["customer_id"],r["site_id"],norm(r["name"]))]
-    result=[("identificação",r["site_id"],norm(r["name"]))]
+    if resource=="contracts":return [("contrato",r["customer_id"],norm(r["name"]))]
+    result=[("identificação",r["customer_id"],norm(r["name"]))]
     if norm(r.get("serial")):result.append(("número de série",norm(r["serial"])))
     return result
 
@@ -177,24 +176,25 @@ def process_rows(resource,rows,confirm,u,skip_duplicates=False,history=False,upd
             emails=[r["email"] for _,r,e in rows if r and not e]
             existing=c.execute("SELECT email FROM users WHERE lower(email)=ANY(%s::text[])",(emails,)).fetchall()
             profiles=available_profiles(c,cid)
+        elif resource=="equipment":existing=c.execute("SELECT e.*,s.customer_id FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s",(cid,)).fetchall()
         else:existing=c.execute(f"SELECT * FROM {resource} WHERE company_id=%s",(cid,)).fetchall()
         matches={}
         for r in existing:
             for k in keys(resource,r):matches.setdefault(k,[]).append(r)
         known=set(matches);seen=set();updated_ids=set()
+        if resource in ("equipment","contracts"):
+            customers={r["id"] for r in c.execute("SELECT id FROM customers WHERE company_id=%s",(cid,)).fetchall()}
         if resource=="equipment":
-            sites={r["id"] for r in c.execute("SELECT id FROM sites WHERE company_id=%s",(cid,)).fetchall()}
             types=set(defaults)|{r["name"] for r in c.execute("SELECT name FROM catalog WHERE company_id=%s AND category='equipment'",(cid,)).fetchall()}
         if resource=="contracts":
-            sites_by_id={r["id"]:r["customer_id"] for r in c.execute("SELECT id,customer_id FROM sites WHERE company_id=%s",(cid,)).fetchall()}
-            equipment_by_id={r["id"]:r["site_id"] for r in c.execute("SELECT id,site_id FROM equipment WHERE company_id=%s",(cid,)).fetchall()}
+            equipment_by_id={r["id"]:r["customer_id"] for r in c.execute("SELECT e.id,s.customer_id FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s",(cid,)).fetchall()}
         for line,row,error in rows:
             if not error and resource=="equipment":
-                if row["site_id"] not in sites:error="Local inexistente nesta empresa"
+                if row["customer_id"] not in customers:error="Cliente inexistente nesta empresa"
                 elif row["kind"] not in types:error="Tipo de equipamento não cadastrado"
             if not error and resource=="contracts":
-                if sites_by_id.get(row["site_id"])!=row["customer_id"]:error="Cliente/local incompatível ou inexistente nesta empresa"
-                elif row["equipment_id"] is not None and equipment_by_id.get(row["equipment_id"])!=row["site_id"]:error="Equipamento não pertence ao local"
+                if row["customer_id"] not in customers:error="Cliente inexistente nesta empresa"
+                elif row["equipment_id"] is not None and equipment_by_id.get(row["equipment_id"])!=row["customer_id"]:error="Equipamento não pertence ao cliente"
                 elif not row["starts"]<=row["next_date"]<=row["ends"]:error="Próxima preventiva fora da vigência"
             if not error and resource=="users":
                 if any(k not in profiles for k in row["roles"]):error="Perfil de acesso inexistente nesta empresa"
@@ -226,6 +226,10 @@ def process_rows(resource,rows,confirm,u,skip_duplicates=False,history=False,upd
                         c.execute("INSERT INTO users(company_id,name,email,password_hash,role,roles,default_profile) VALUES(%s,%s,%s,%s,%s,%s,%s)",(cid,row["name"],row["email"],password_hash(row["password"]),profiles[row["role"]]["base_role"],row["roles"],row["role"]))
                     except UniqueViolation:raise HTTPException(409,"E-mail já cadastrado; valide a planilha novamente.")
                     continue
+                if resource in ("equipment","contracts"):
+                    row=dict(row)
+                    row["site_id"],_=resolve_customer_site(c,cid,row["customer_id"],row.get("equipment_id"))
+                    if resource=="equipment":row.pop("customer_id")
                 cols=",".join(row);placeholders=",".join(["%s"]*(len(row)+1))
                 c.execute(f"INSERT INTO {resource}(company_id,{cols}) VALUES({placeholders})",(cid,*row.values()))
         if history and confirm and not errors:

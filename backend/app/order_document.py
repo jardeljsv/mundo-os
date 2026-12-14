@@ -74,7 +74,7 @@ def render_order(i,row,info):
     banner.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),NAVY),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),12),("RIGHTPADDING",(0,0),(-1,-1),12),("TOPPADDING",(0,0),(-1,-1),11),("BOTTOMPADDING",(0,0),(-1,-1),11)]))
     story=[header,banner,section("01  |  IDENTIFICAÇÃO DO ATENDIMENTO"),fields([
         ("Cliente",info.get("customer")),("CPF / CNPJ",info.get("customer_document")),
-        ("Local de atendimento",info.get("site")),("Endereço do atendimento",info.get("address")),
+        ("Endereço do atendimento",info.get("address")),
         ("Contato responsável",info.get("customer_contact")),("Telefone / e-mail"," | ".join(str(info[k]) for k in ("customer_phone","customer_email") if info.get(k))),
         ("Equipamento",info.get("equipment") or row.get("requested_equipment_type")),("Técnico responsável",info.get("technician")),
         ("Tipo de atendimento",KINDS.get(row.get("kind"),row.get("kind"))),("Prioridade",PRIORITIES.get(row.get("priority"),row.get("priority"))),

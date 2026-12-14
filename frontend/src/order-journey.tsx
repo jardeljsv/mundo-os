@@ -11,7 +11,7 @@ export function OrderWizard({data,queues,busy,onCancel,onCreate,api,onDataChange
  const [added,A]=useState<any[]>([]),[adding,AC]=useState(false),[saving,SV]=useState(false),[newCustomer,NC]=useState<Record<string,string>>({kind:"PF"});
  const customers=[...(data.customers||[]),...added.filter(r=>!(data.customers||[]).some((x:any)=>x.id===r.id))];
  const selectedCustomer=customers.find(r=>String(r.id)===draft.customer_id);
- const sites=(data.sites||[]).filter((r:any)=>String(r.customer_id)===draft.customer_id), equipment=(data.equipment||[]).filter((r:any)=>sites.some((s:any)=>s.id===r.site_id));
+ const equipment=(data.equipment||[]).filter((r:any)=>String(r.customer_id)===draft.customer_id);
  async function saveCustomer(){E("");if(!newCustomer.name?.trim()||!newCustomer.street?.trim()||!newCustomer.city?.trim()){E("Informe o nome, logradouro e cidade do cliente.");return}SV(true);try{const r=await api("orders/customer",newCustomer);A(old=>[...old,r]);set("customer_id",String(r.id));AC(false);NC({kind:"PF"});try{await onDataChanged?.()}catch{E("Cliente cadastrado. A lista geral será atualizada posteriormente.")}}catch(e){E(String(e))}finally{SV(false)}}
  const name=(rows:any[],id:string)=>rows.find(r=>String(r.id)===id)?.name||"Não definido";
  const set=(key:string,value:string)=>D(old=>({...old,[key]:value,...(key==="customer_id"?{site_id:"",equipment_id:""}:key==="site_id"?{equipment_id:""}:{})}));

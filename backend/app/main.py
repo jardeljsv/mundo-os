@@ -103,8 +103,8 @@ class Login(BaseModel):
     password: str = Field(min_length=1,max_length=128)
 
 BUILTINS={"admin":"Administrador","supervisor":"Supervisor","technician":"Técnico","finance":"Financeiro","operator":"Operador"}
-COMMON=["orders","agenda","reports","customers","sites","equipment","catalog"]
-MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","sites","equipment"]}
+COMMON=["orders","agenda","reports","customers","equipment","catalog"]
+MODULES={"admin":COMMON+["inventory","contracts","checklists","portalAdmin","finance","audit","users","profiles","company","communications","integrations","queues"],"supervisor":COMMON+["inventory","contracts","checklists","portalAdmin","audit","queues"],"technician":COMMON,"finance":COMMON+["finance"],"operator":["orders","agenda","customers","equipment"]}
 Role=str
 def available_profiles(c,cid):
     rows=[{"id":k,"name":v,"base_role":k,"modules":MODULES[k],"builtin":True} for k,v in BUILTINS.items()]
@@ -113,6 +113,7 @@ def available_profiles(c,cid):
     for r in rows:
         if r["id"] in overrides:
             v=overrides[r["id"]];r.update(name=v["name"],base_role=v["base_role"],modules=v["modules"],configured=True)
+        r["modules"]=[module for module in r["modules"] if module!="sites"]
         r["base_modules"]=MODULES
         r["available_modules"]=MODULES[r["base_role"]] if r["id"]=="admin" else [m for m in MODULES[r["base_role"]] if m not in ("users","profiles")]
     return {r["id"]:r for r in rows}
@@ -376,7 +377,8 @@ class Site(Record):
     name: Required
     address: Annotated[str, Field(min_length=1,max_length=500)]
 class Equipment(Record):
-    site_id: int = Field(gt=0)
+    site_id: int | None = Field(default=None,gt=0)
+    customer_id: int | None = Field(default=None,gt=0)
     name: Required
     kind: Required
     brand: Short = ""
@@ -398,7 +400,7 @@ def seed(c,company_id):
     for name in defaults:
         c.execute("INSERT INTO catalog(company_id,category,name) VALUES(%s,'equipment',%s) ON CONFLICT DO NOTHING",(company_id,name))
 def table(resource):
-    if resource not in models:
+    if resource=="sites" or resource not in models:
         raise HTTPException(404,"Cadastro inexistente")
     return resource
 def validated(resource,data):
@@ -407,7 +409,24 @@ def validated(resource,data):
         return models[resource].model_validate(data).model_dump()
     except ValidationError:
         raise HTTPException(422,"Verifique os campos obrigatórios e seus limites")
-def check_refs(c,resource,values,cid):
+def check_refs(c,resource,values,cid,record_id=None):
+    if resource=="equipment":
+        from app.workflow import resolve_customer_site
+        customer_id=values.pop("customer_id",None)
+        old=None
+        if record_id is not None:
+            old=c.execute("SELECT e.site_id,s.customer_id FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s AND e.id=%s FOR UPDATE OF e",(cid,record_id)).fetchone()
+            if not old:raise HTTPException(404,"Equipamento inexistente")
+        if values.get("site_id") is not None:
+            site=c.execute("SELECT customer_id FROM sites WHERE company_id=%s AND id=%s",(cid,values["site_id"])).fetchone()
+            if not site or (customer_id is not None and site["customer_id"]!=customer_id):raise HTTPException(422,"Vínculo de cliente inválido")
+            customer_id=site["customer_id"]
+        elif customer_id is not None:
+            values["site_id"]=old["site_id"] if old and old["customer_id"]==customer_id else resolve_customer_site(c,cid,customer_id)[0]
+        else:raise HTTPException(422,"Informe o cliente do equipamento")
+        if old and old["site_id"]!=values["site_id"] and c.execute("SELECT 1 FROM work_orders WHERE equipment_id=%s UNION ALL SELECT 1 FROM contracts WHERE equipment_id=%s LIMIT 1",(record_id,record_id)).fetchone():
+            raise HTTPException(409,"Equipamento vinculado a OS ou contrato; não é possível transferir seu cliente")
+
     ref={"sites":("customers","customer_id"),"equipment":("sites","site_id")}.get(resource)
     if ref and not c.execute(f"SELECT id FROM {ref[0]} WHERE company_id=%s AND id=%s",(cid,values[ref[1]])).fetchone():
         raise HTTPException(422,"Vínculo inválido")
@@ -433,10 +452,10 @@ def overview(u=Depends(current)):
         calendar_rows=listing(c,{**u,"role":"operator"}) if role=="finance" and access(u,"agenda") else rows
         forecast=c.execute("""SELECT COALESCE(sum(CASE WHEN b.order_id IS NOT NULL THEN b.amount-b.discount ELSE q.labor+q.materials-q.discount END),0) AS total FROM work_orders w LEFT JOIN billing b ON b.order_id=w.id LEFT JOIN quotes q ON q.order_id=w.id AND q.status=\'approved\' WHERE w.company_id=%s AND w.status<>\'paid\'""",(u["company_id"],)).fetchone()["total"] if financial else None
         quote_count=c.execute("SELECT count(*) AS total FROM work_orders w JOIN quotes q ON q.order_id=w.id WHERE w.company_id=%s AND w.status<>'paid'",(u["company_id"],)).fetchone()["total"] if financial else None
-        records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if role=="admin" and access(u,t)}
+        records={t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","equipment") if role=="admin" and access(u,t)}
     def day(r,key):return r[key].astimezone(tz).date() if r.get(key) else None
     def safe_row(r):
-        return {k:r.get(k) for k in ("id","title","customer","site","equipment","technician","priority","status","scheduled_at")}
+        return {k:r.get(k) for k in ("id","title","customer","service_address","equipment","technician","priority","status","scheduled_at")}
     active=[r for r in rows if r["status"] in ("open","assigned","in_progress")]
     agenda=sorted([r for r in active if r.get("scheduled_at")],key=lambda r:r["scheduled_at"])
     due=[r for r in agenda if r["scheduled_at"]<now]
@@ -469,13 +488,14 @@ def overview(u=Depends(current)):
 def dashboard(u=Depends(current)):
     if u["role"]=="operator":raise HTTPException(403,"Visão geral indisponível para o Operador")
     with db() as c:
-        return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","sites","equipment") if access(u,t)}
+        return {t:c.execute(f"SELECT count(*) AS total FROM {t} WHERE company_id=%s",(u["company_id"],)).fetchone()["total"] for t in ("customers","equipment") if access(u,t)}
 
 @app.get("/api/records/{resource}")
 def records(resource:str,u=Depends(current)):
     t=table(resource)
     with db() as c:
         if t=="catalog": seed(c,u["company_id"])
+        if t=="equipment":return c.execute("SELECT e.*,s.customer_id FROM equipment e JOIN sites s ON s.id=e.site_id AND s.company_id=e.company_id WHERE e.company_id=%s ORDER BY e.name,e.id",(u["company_id"],)).fetchall()
         return c.execute(f"SELECT * FROM {t} WHERE company_id=%s ORDER BY name,id",(u["company_id"],)).fetchall()
 @app.post("/api/records/{resource}",status_code=201)
 def create_record(resource:str,data:dict,u=Depends(operational)):
@@ -494,7 +514,7 @@ def edit_record(resource:str,record_id:int,data:dict,u=Depends(operational)):
     t=table(resource); values=validated(t,data); cid=u["company_id"]
     if t=="catalog": raise HTTPException(403,"Cadastros auxiliares não podem ser renomeados nesta versão")
     with db() as c:
-        check_refs(c,t,values,cid)
+        check_refs(c,t,values,cid,record_id)
         assignments=", ".join(k+"=%s" for k in values)
         result=c.execute(f"UPDATE {t} SET {assignments} WHERE company_id=%s AND id=%s RETURNING *",(*values.values(),cid,record_id)).fetchone()
         if not result: raise HTTPException(404,"Registro inexistente")

@@ -77,7 +77,7 @@ def main():
     check("Perfil padrão editado",req("/me",tech)["profile_names"]["technician"]=="Técnico HML")
     req("/reports",tech,expected=403)
     req("/profiles/admin",a,{"name":"Administrador","base_role":"admin","modules":["reports"]},method="PUT",expected=422)
-    req("/profiles/technician",a,{"name":"Técnico","base_role":"technician","modules":["orders","agenda","reports","customers","sites","equipment","catalog"]},method="PUT")
+    req("/profiles/technician",a,{"name":"Técnico","base_role":"technician","modules":["orders","agenda","reports","customers","equipment","catalog"]},method="PUT")
     req(f"/users/{tid}/profiles",b,{"role":"technician","roles":["technician","supervisor"]},method="PUT",expected=404)
     req(f"/users/{tid}/profiles",tech,{"role":"admin","roles":["admin"]},method="PUT",expected=403)
     req(f"/users/{tid}/profiles",a,{"role":"finance","roles":["technician"]},method="PUT",expected=422)
@@ -112,13 +112,20 @@ def main():
     check("Cliente editado",req("/records/customers",a)[0]["notes"]=="Editado durante homologação")
     check("Cliente invisível para outra empresa",req("/records/customers",b)==[])
     req("/records/customers",tech,{"name":"Proibido","kind":"PF"},expected=403)
-    site=req("/records/sites",a,{"customer_id":customer,"name":"Portaria","address":"Rua fictícia, 10"},expected=201)["id"]
-    req("/records/sites",b,{"customer_id":customer,"name":"Inválido","address":"Teste"},expected=422)
+    req("/records/sites",a,expected=404)
+    req("/records/sites",a,{"customer_id":customer,"name":"Portaria","address":"Rua fictícia, 10"},expected=404)
+    check("Locais removidos dos perfis",all("sites" not in p["modules"] for p in req("/profiles",a)))
+    check("Locais removidos dos indicadores","sites" not in req("/dashboard",a))
     req("/records/catalog",a,{"category":"brand","name":"Fabricante HML"},expected=201)
     req("/records/catalog",a,{"category":"service","name":"Manutenção HML"},expected=201)
     req("/records/catalog",a,{"category":"equipment","name":"Câmera HML"},expected=201)
     check("Tipos de catálogo padrão",any(r["name"]=="Câmera CFTV" for r in req("/records/catalog",a)))
-    equipment=req("/records/equipment",a,{"site_id":site,"name":"Câmera 01","kind":"Câmera HML","brand":"Fabricante HML","model":"TESTE","serial":"HML-01","location":"Portaria"},expected=201)["id"]
+    asset={"customer_id":customer,"name":"Câmera 01","kind":"Câmera HML","brand":"Fabricante HML","model":"TESTE","serial":"HML-01","location":"Portaria"}
+    req("/records/equipment",b,asset,expected=422)
+    asset_created=req("/records/equipment",a,asset,expected=201)
+    equipment,site=asset_created["id"],asset_created["site_id"]
+    check("Equipamento vinculado diretamente ao cliente",any(r["id"]==equipment and r["customer_id"]==customer for r in req("/records/equipment",a)))
+    req("/records/equipment/"+str(equipment),a,asset,method="PUT")
     check("QR PNG",req(f"/operations/equipment/{equipment}/qr",a,binary=True).startswith(b"\x89PNG"))
     req(f"/operations/equipment/{equipment}/qr",b,expected=404)
     req("/operations/templates",a,{"kind":"Câmera HML","item":"Verificar imagem"})
@@ -248,7 +255,8 @@ def main():
     new_id=req("/portal/requests",portal_login,request,expected=201)["id"]
     check("Solicitação aparece na fila",req(f"/orders/{new_id}",a)["request_source"]=="portal")
     check("Tipos do catálogo no portal", "Câmera HML" in req("/portal",portal_login)["equipment_types"])
-    new_site_req={**request,"site_id":None,"equipment_id":None,"equipment_type":"Câmera HML","new_site_name":"Nova unidade HML","new_site_address":"Endereço fictício"}
+    req("/portal/requests",portal_login,{**request,"site_id":None,"equipment_id":None,"new_site_name":"Nova unidade HML","new_site_address":"Endereço fictício"},expected=422)
+    new_site_req={**request,"site_id":None,"equipment_id":None,"equipment_type":"Câmera HML"}
     req("/portal/requests",portal_login,{**new_site_req,"equipment_type":"Tipo inexistente"},expected=422)
     new_site_id=req("/portal/requests",portal_login,new_site_req,expected=201)["id"]
     check("Pedido sem ativo cadastrado",req(f"/orders/{new_site_id}",a)["requested_equipment_type"]=="Câmera HML")
@@ -262,7 +270,7 @@ def main():
     check("PDF portal",req(f"/portal/orders/{oid}/pdf",portal,binary=True).startswith(b"%PDF"))
     req("/operations/portal/"+str(customer),a,method="DELETE")
     req("/portal",portal,expected=401)
-    today=date.today();req("/operations/contracts",a,{"customer_id":customer,"site_id":site,"equipment_id":equipment,"name":"Contrato HML","starts":str(today),"ends":str(today+timedelta(days=365)),"monthly":"850","interval_days":30,"next_date":str(today)})
+    today=date.today();req("/operations/contracts",a,{"customer_id":customer,"equipment_id":equipment,"name":"Contrato HML","starts":str(today),"ends":str(today+timedelta(days=365)),"monthly":"850","interval_days":30,"next_date":str(today)})
     check("Contrato cadastrado",len(req("/operations/contracts",a))==1)
     # Scheduler must generate exactly one due OS; don't call generator on live tenants.
     deadline=time.monotonic()+95
@@ -294,7 +302,7 @@ def main():
     req("/integration/v1/equipment",it,expected=403)
     req("/me",it,expected=401)
     req("/integration/v1/orders",a,expected=401)
-    order={"customer_id":customer,"site_id":site,"equipment_id":equipment,"title":"OS integração HML","description":"Teste de integração","kind":"corretiva","priority":"normal"}
+    order={"customer_id":customer,"equipment_id":equipment,"title":"OS integração HML","description":"Teste de integração","kind":"corretiva","priority":"normal"}
     req("/integration/v1/orders",it,{**order,"site_id":999999999},expected=422)
     ext=req("/integration/v1/orders",it,order,expected=201)["id"]
     check("OS criada pela API",req(f"/orders/{ext}",a)["request_source"]=="integration")
@@ -327,7 +335,7 @@ def main():
     check("Duplicidade Excel bloqueada",duplicate["imported"]==0 and len(duplicate["errors"])==1)
     invalid=batch_file("customers",[["Cliente válido "+RUN,"PF"],["","PJ"]])
     check("Lote inválido não grava parcialmente",req("/records/customers/import",a,{"content":invalid,"confirm":True})["imported"]==0 and len(req("/records/customers",a))==before+1)
-    equipment_import=batch_file("equipment",[[site,"Equipamento Excel "+RUN,"Câmera HML","","","EXCEL-"+RUN]])
+    equipment_import=batch_file("equipment",[[customer,"Equipamento Excel "+RUN,"Câmera HML","","","EXCEL-"+RUN]])
     check("Vínculo externo rejeitado",req("/records/equipment/import",b,{"content":equipment_import,"confirm":True})["imported"]==0)
     check("Importação Excel equipamento",req("/records/equipment/import",a,{"content":equipment_import,"confirm":True})["imported"]==1)
     req("/records/users/import/template",supervisor,expected=403)
@@ -340,7 +348,7 @@ def main():
     imported_me=req("/me",imported_user)
     check("Senha e perfis importados",imported_me["role"]=="operator" and "technician" in imported_me["roles"])
     check("E-mail duplicado bloqueado",req("/records/users/import",a,{"content":users_import,"confirm":True})["imported"]==0)
-    contract_import=batch_file("contracts",[["Contrato Excel "+RUN,customer,site,equipment,str(date.today()),str(date.today()+timedelta(days=365)),"100,50",30,str(date.today()+timedelta(days=30))]])
+    contract_import=batch_file("contracts",[["Contrato Excel "+RUN,customer,equipment,str(date.today()),str(date.today()+timedelta(days=365)),"100,50",30,str(date.today()+timedelta(days=30))]])
     check("Contrato de outra empresa rejeitado",req("/records/contracts/import",b,{"content":contract_import,"confirm":True})["imported"]==0)
     check("Importação Excel de contrato",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==1)
     check("Contrato duplicado rejeitado",req("/records/contracts/import",a,{"content":contract_import,"confirm":True})["imported"]==0)
@@ -361,11 +369,11 @@ def main():
     check("Guiado atualiza seletivamente",guide("customers",[{**guided_customer,"phone":"6100000000"}],confirm=True,update_lines=[2])["updated"]==1)
     check("Guiado rejeita lote incompleto",guide("customers",[{"name":"Não gravar "+RUN,"kind":"PF"},{"kind":"PJ"}],confirm=True)["imported"]==0 and len(req("/records/customers",a))==before+1)
     check("Histórico guiado isolado",len(req("/records/customers/import/history",a))>=3 and not req("/records/customers/import/history",b))
-    guided_eq={"customer_ref":c["name"],"site_id":"Portaria","name":"Ativo Guiado "+RUN,"kind":"Câmera HML","serial":"GUIDED-"+RUN}
-    check("Equipamento resolve cliente e local por nome",guide("equipment",[guided_eq],confirm=True)["imported"]==1)
+    guided_eq={"customer_id":c["name"],"name":"Ativo Guiado "+RUN,"kind":"Câmera HML","serial":"GUIDED-"+RUN}
+    check("Equipamento resolve cliente por nome",guide("equipment",[guided_eq],confirm=True)["imported"]==1)
     refs=req("/records/equipment/import/references",b)
-    check("Referências não cruzam empresas",all(not refs[k] for k in ("customers","sites","equipment")))
-    guided_contract={"name":"Contrato Guiado "+RUN,"customer_id":c["name"],"site_id":"Portaria","equipment_id":"Câmera 01","starts":str(date.today()),"ends":str(date.today()+timedelta(days=100)),"monthly":"99,50","interval_days":"30","next_date":str(date.today()+timedelta(days=30))}
+    check("Referências não cruzam empresas",all(not refs[k] for k in ("customers","equipment")))
+    guided_contract={"name":"Contrato Guiado "+RUN,"customer_id":c["name"],"equipment_id":"Câmera 01","starts":str(date.today()),"ends":str(date.today()+timedelta(days=100)),"monthly":"99,50","interval_days":"30","next_date":str(date.today()+timedelta(days=30))}
     check("Contrato guiado resolve vínculos",guide("contracts",[guided_contract],confirm=True)["imported"]==1)
     guided_email=f"guiado-{RUN}@example.invalid"
     user_input={"name":"Usuário Guiado","email":guided_email,"role":"Técnico"}
